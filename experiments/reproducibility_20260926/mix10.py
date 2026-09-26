@@ -27,12 +27,29 @@ class TimelyCollector(ReconnectingCollector):
         self.connect()
         return self.wait_state(lambda m:'config' in m and 'schedMode' in m,20)
 
+def predecessor_ready(summary):
+    if summary.get('status') == 'stopped':
+        raise RuntimeError('Predecessor stopped; successor will not start')
+    if summary.get('status') != 'complete':
+        return False
+    if summary.get('completed_runs') != 3 or summary.get('settings_restored') is not True:
+        raise RuntimeError('Predecessor completion/restoration not verified')
+    return True
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--restore-schedule',type=Path); p.add_argument('--start',action='store_true'); p.add_argument('--output',type=Path,required=True)
     p.add_argument('--mix-ms',type=int,choices=(5000,10000),default=10000)
+    p.add_argument('--drop-ul',type=int,choices=(20,33,50),default=33)
+    p.add_argument('--after',type=Path,help='Wait for this predecessor summary to complete and restore')
     a=p.parse_args()
     if not a.start: p.error('--start required')
+    if a.after:
+        print('Waiting for predecessor: '+str(a.after),flush=True)
+        deadline=time.monotonic()+4*3600
+        while not predecessor_ready(json.loads(a.after.read_text())):
+            if time.monotonic()>deadline: raise TimeoutError('Predecessor wait exceeded four hours')
+            time.sleep(1)
     a.output.mkdir(parents=True,exist_ok=False)
     c=TimelyCollector('khpro.local',a.output)
     summary={'status':'preparing','completed_runs':0,'started_utc':utc()}
@@ -53,12 +70,15 @@ def main():
         c.fresh()
         if not idle(c.state) or fixed_config(c.state)!=original: raise RuntimeError('State changed during preparation')
         changed=True
-        write_json(a.output/'restoration_pending.json',{'schedule':schedule,'mix_delay':original['mix_delay']})
+        write_json(a.output/'restoration_pending.json',{'schedule':schedule,'mix_delay':original['mix_delay'],'drop_ul':original['drop_ul']})
         c.send_once({'type':'schedule','mode':2})
         c.wait_state(lambda m:m.get('schedMode')==2 and idle(c.state),20)
         c.send_once({'type':'config','key':'mix_delay','value':a.mix_ms})
         c.fresh()
-        expected=dict(original,mix_delay=a.mix_ms)
+        if a.drop_ul != original['drop_ul']:
+            c.send_once({'type':'config','key':'drop_ul','value':a.drop_ul})
+            c.fresh()
+        expected=dict(original,mix_delay=a.mix_ms,drop_ul=a.drop_ul)
         c.expected_config=expected
         write_json(a.output/'configured_state.json',c.state)
         validate_run_state(c.state,expected,3)
@@ -84,6 +104,9 @@ def main():
                 if not idle(c.state): raise RuntimeError('Still busy; restoration deferred')
                 c.send_once({'type':'config','key':'mix_delay','value':original['mix_delay']})
                 c.fresh()
+                if c.state['config']['drop_ul'] != original['drop_ul']:
+                    c.send_once({'type':'config','key':'drop_ul','value':original['drop_ul']})
+                    c.fresh()
                 if fixed_config(c.state)!=original: raise RuntimeError('Configuration restoration mismatch')
                 if not c.restore(schedule): raise RuntimeError('Schedule restoration pending')
                 summary['settings_restored']=True
