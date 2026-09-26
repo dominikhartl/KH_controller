@@ -144,6 +144,12 @@
         <div class="gd-body"><canvas id="chart-gran"></canvas></div>
       </details>
     </div>
+    <div class="card" style="padding:var(--s4);margin-top:var(--s3)">
+      <h3>Raw experiments</h3>
+      <p style="font-size:var(--t-xs);color:var(--text-secondary)">Latest 20 raw attempts. These results do not update the normal KH chart or aquarium-control value. Completed does not establish reproducibility; flagged and failed attempts remain visible.</p>
+      <div id="raw-experiment-results" style="overflow-x:auto">Loading raw experiments…</div>
+      <a href="/history/attempts.csv" download="kh_raw_attempts.csv" style="font-size:var(--t-xs)">Download attempt log</a>
+    </div>
   </section>
 
   <!-- ============================== SETUP ============================== -->
@@ -460,6 +466,6 @@
   </footer>
 
   <script src="chart.min.js?v=3"></script>
-  <script src="app.js?v=55"></script>
+  <script src="app.js?v=56"></script>
 </body>
 </html>

@@ -3,6 +3,56 @@
 
   var MAX_SCHEDULES = 8;
 
+  // Raw experiments are visible independently from retained control/history KH.
+  var rawHistoryLoading = false, rawHistoryRunId = null;
+  function parseRawAttempts(text) {
+    return text.trim().split(/\r?\n/).map(function(line) {
+      var c = line.split(',');
+      if (c.length < 13 || c[3] !== '1') return null;
+      var timestamp = Number(c[0]), id = Number(c[1]);
+      if (!Number.isFinite(timestamp) || timestamp <= 0 || !Number.isFinite(id) || id <= 0) return null;
+      var value = c[2].trim() === '' ? NaN : Number(c[2]);
+      var temp = c[6].trim() === '' ? NaN : Number(c[6]);
+      return {ts:timestamp, id:id, kh:Number.isFinite(value) ? value : null,
+        temp:Number.isFinite(temp) ? temp : null,
+        status:c[5] === '1' ? 'Hardware fault' : !Number.isFinite(value) ? 'Failed' : c[4] === '1' ? 'Flagged' : 'Completed'};
+    }).filter(function(r) { return r !== null; }).sort(function(a,b) { return b.ts-a.ts; }).slice(0,20);
+  }
+  function renderRawAttempts(rows) {
+    var el = document.getElementById('raw-experiment-results');
+    if (!el) return;
+    el.textContent = '';
+    if (!rows.length) { el.textContent = 'No raw experiments recorded.'; return; }
+    var table = document.createElement('table');
+    table.style.cssText = 'width:100%;border-collapse:collapse;font-size:0.85em';
+    var heading = document.createElement('tr');
+    ['Completed','dKH','°C','Status'].forEach(function(label) {
+      var cell = document.createElement('th'); cell.textContent = label; heading.appendChild(cell);
+    });
+    table.appendChild(heading);
+    rows.forEach(function(row) {
+      var tr = document.createElement('tr'); tr.style.borderTop = '1px solid var(--border)';
+      var date = new Date(row.ts*1000);
+      [date.toLocaleDateString(undefined,{month:'short',day:'numeric'})+' '+date.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'}),
+        row.kh === null ? '—' : row.kh.toFixed(3), row.temp === null ? '—' : row.temp.toFixed(2), row.status].forEach(function(value) {
+          var td = document.createElement('td'); td.textContent = value; td.style.padding = '8px 4px'; tr.appendChild(td);
+        });
+      table.appendChild(tr);
+    });
+    el.appendChild(table);
+  }
+  function loadRawAttempts() {
+    if (rawHistoryLoading) return;
+    rawHistoryLoading = true;
+    fetch('/history/attempts.csv', {cache:'no-store'}).then(function(response) {
+      if (response.status === 404 || response.status === 204) return '';
+      if (!response.ok) throw new Error('History request failed');
+      return response.text();
+    }).then(function(text) { renderRawAttempts(parseRawAttempts(text)); }).catch(function() {
+      setText('raw-experiment-results', 'Raw experiment history unavailable. Reconnect to retry.');
+    }).finally(function() { rawHistoryLoading = false; });
+  }
+
   // --- WebSocket ---
   var ws, wsOk = false, reconnTimer, reconnDelay = 3000;
   var chartDays = 7;
@@ -17,6 +67,7 @@
       wsOk = true;
       lastMsgTime = Date.now();
       setDot('ws', true);
+      loadRawAttempts();
       // Spark fetches first (always 7d). Order is preserved over WS so the
       // first kh/ph history responses fill sparkKhData/sparkPhData.
       sparkFetchPending.kh = true;
@@ -246,6 +297,10 @@
   }
 
   function updateState(d) {
+    if (d.busy === false && d.runId !== undefined && d.runId !== rawHistoryRunId) {
+      rawHistoryRunId = d.runId;
+      loadRawAttempts();
+    }
     // Device name and version
     if (d.deviceName) {
       // Header shows just the device name; footer carries the version.
