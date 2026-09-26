@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded three-run 10-second mixing experiment. Never retry physical commands."""
+"""Bounded three-run mixing experiment (5 or 10 seconds). Never retry physical commands."""
 import argparse, json, time, urllib.request, urllib.error
 from pathlib import Path
 from resume_remaining import ReconnectingCollector
@@ -30,6 +30,7 @@ class TimelyCollector(ReconnectingCollector):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--restore-schedule',type=Path); p.add_argument('--start',action='store_true'); p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--mix-ms',type=int,choices=(5000,10000),default=10000)
     a=p.parse_args()
     if not a.start: p.error('--start required')
     a.output.mkdir(parents=True,exist_ok=False)
@@ -55,9 +56,9 @@ def main():
         write_json(a.output/'restoration_pending.json',{'schedule':schedule,'mix_delay':original['mix_delay']})
         c.send_once({'type':'schedule','mode':2})
         c.wait_state(lambda m:m.get('schedMode')==2 and idle(c.state),20)
-        c.send_once({'type':'config','key':'mix_delay','value':10000})
+        c.send_once({'type':'config','key':'mix_delay','value':a.mix_ms})
         c.fresh()
-        expected=dict(original,mix_delay=10000)
+        expected=dict(original,mix_delay=a.mix_ms)
         c.expected_config=expected
         write_json(a.output/'configured_state.json',c.state)
         validate_run_state(c.state,expected,3)
