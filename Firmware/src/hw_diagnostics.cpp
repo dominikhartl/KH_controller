@@ -96,7 +96,7 @@ static NoiseStats motorOffNoise, motorOnNoise;
 static float phSlope = 0;
 static float noiseStddevPH = 0;
 static float noisePtpPH = 0;
-static float noiseKhPct = 0;  // estimated relative KH uncertainty %
+
 static bool phNoiseValid = false;
 
 // Temperature
@@ -508,11 +508,9 @@ static void testTemperature() {
 
   for (int i = 0; i < 5; i++) {
     float t = getWaterTemperatureC();
-    if (t == DEFAULT_MEASUREMENT_TEMP_C && hasTemperatureSensor()) {
-      // getWaterTemperatureC returns default on DEVICE_DISCONNECTED_C (-127)
-      tempCrcError = true;
-    } else if (fabsf(t - 85.0f) < 0.1f) {
-      tempPorDetected = true;
+    if (!isfinite(t)) {
+      tempCrcError = true;  // Read failure; exact bus/CRC/POR cause is unavailable.
+      continue;
     }
     tempReadings[tempReadingCount++] = t;
     delay(200);
@@ -521,7 +519,7 @@ static void testTemperature() {
   // Compute mean/stddev
   float sum = 0;
   for (int i = 0; i < tempReadingCount; i++) sum += tempReadings[i];
-  tempMean = sum / tempReadingCount;
+  tempMean = tempReadingCount ? sum / tempReadingCount : 0;
   float sumSq = 0;
   for (int i = 0; i < tempReadingCount; i++) {
     float d = tempReadings[i] - tempMean;
@@ -727,9 +725,6 @@ void runHardwareDiagnostics() {
     if (phSlope > 50.0f) {  // sanity: slope must be positive and reasonable
       noiseStddevPH = adcPhNoise.stddevMv / phSlope;
       noisePtpPH = adcPhNoise.ptpMv / phSlope;
-      // Estimated KH uncertainty %: Gran regression over ~15 points
-      // σ_KH/KH ≈ σ_pH * ln(10) / √N
-      noiseKhPct = noiseStddevPH * 2.302585f / sqrtf(15.0f) * 100.0f;
       phNoiseValid = true;
     }
   }
@@ -840,23 +835,20 @@ bool serveHWDiagChunk(int section, char* buf, size_t bufSize, size_t* written) {
       if (adcBaselineSkipped) {
         P("\"baseline\":{\"skipped\":true},\"noise_ratio\":null,");
       } else {
-        P("\"baseline\":{\"skipped\":false,\"label\":\"AIN1 (unconnected, ADC noise floor)\",");
+        P("\"baseline\":{\"skipped\":false,\"label\":\"AIN1 (unconnected; floating input, not ADC noise floor)\",");
         P("\"n_samples\":%d,\"rate_sps\":16,", adcBaselineNoise.nSamples);
         P("\"mean_mv\":%.3f,\"stddev_mv\":%.3f,\"ptp_mv\":%.3f},",
           adcBaselineNoise.meanMv, adcBaselineNoise.stddevMv, adcBaselineNoise.ptpMv);
         P("\"noise_ratio\":%.2f,", adcNoiseRatio);
-        P("\"noise_ratio_desc\":\"pH circuit noise is %.1fx the ADC noise floor\",",
+        P("\"noise_ratio_desc\":\"pH/floating-input standard deviation ratio %.1f; no source attribution\",",
           adcNoiseRatio);
       }
 
       if (phNoiseValid) {
-        const char* impact = (noiseStddevPH < 0.05f) ? "Negligible" :
-                             (noiseStddevPH < 0.15f) ? "Low" :
-                             (noiseStddevPH < 0.30f) ? "Moderate" : "High";
         P("\"noise_ph\":{\"valid\":true,\"stddev_ph\":%.3f,\"ptp_ph\":%.3f,",
           noiseStddevPH, noisePtpPH);
-        P("\"slope_mv_per_ph\":%.1f,\"est_kh_pct\":%.1f,\"impact\":\"%s\"},",
-          phSlope, noiseKhPct, impact);
+        P("\"slope_mv_per_ph\":%.1f,\"est_kh_pct\":null,\"impact\":\"Not estimated\",\"note\":\"Voltage-equivalent pH scatter only; does not estimate total KH uncertainty or pump error\"},",
+          phSlope);
       } else {
         P("\"noise_ph\":{\"valid\":false},");
       }
@@ -881,7 +873,7 @@ bool serveHWDiagChunk(int section, char* buf, size_t bufSize, size_t* written) {
         float datasheetUv = 7.8f;
         P("\"datasheet_comparison\":{\"measured_uv\":%.1f,\"datasheet_uv\":%.1f,\"ratio\":%.1f,",
           measuredUv, datasheetUv, measuredUv / datasheetUv);
-        P("\"note\":\"Ratio >10 indicates external circuit dominates noise\"}},");
+        P("\"note\":\"Reference assumes ADS1115 and matched test conditions; chip identity and noise source unverified\"}},");
       } else {
         P("\"datasheet_comparison\":null},");
       }
@@ -894,7 +886,7 @@ bool serveHWDiagChunk(int section, char* buf, size_t bufSize, size_t* written) {
         float deltaSd = motorOnNoise.stddevMv - motorOffNoise.stddevMv;
         float deltaPct = (motorOffNoise.stddevMv > 0.001f)
           ? (deltaSd / motorOffNoise.stddevMv) * 100.0f : 0;
-        P("\"motor_noise_comparison\":{\"skipped\":false,");
+        P("\"motor_noise_comparison\":{\"skipped\":false,\"note\":\"Enabled holding current only; no stepping, so moving motor interference is untested\",");
         P("\"motors_off\":{\"n_samples\":%d,\"mean_mv\":%.3f,\"stddev_mv\":%.3f,\"ptp_mv\":%.3f},",
           motorOffNoise.nSamples, motorOffNoise.meanMv, motorOffNoise.stddevMv, motorOffNoise.ptpMv);
         P("\"motors_on\":{\"n_samples\":%d,\"mean_mv\":%.3f,\"stddev_mv\":%.3f,\"ptp_mv\":%.3f},",
@@ -909,7 +901,7 @@ bool serveHWDiagChunk(int section, char* buf, size_t bufSize, size_t* written) {
         P("\"mean_mv\":%.1f,\"stddev_mv\":%.2f,\"min_mv\":%.1f,\"max_mv\":%.1f,\"ptp_mv\":%.1f,",
           internalAdcNoise.meanMv, internalAdcNoise.stddevMv,
           internalAdcNoise.minMv, internalAdcNoise.maxMv, internalAdcNoise.ptpMv);
-        P("\"note\":\"ESP32 12-bit ADC on GPIO36 (VP, unconnected — board noise reference)\"},");
+        P("\"note\":\"ESP32 12-bit ADC on GPIO36 (VP, unconnected floating input; not a board noise floor)\"},");
       } else {
         P("\"internal_adc\":{\"skipped\":true},");
       }
@@ -922,9 +914,10 @@ bool serveHWDiagChunk(int section, char* buf, size_t bufSize, size_t* written) {
         P("\"temperature\":{\"skipped\":false,\"present\":true,");
         P("\"readings\":[");
         for (int i = 0; i < tempReadingCount; i++) P("%s%.1f", i ? "," : "", tempReadings[i]);
-        P("],\"mean_c\":%.2f,\"stddev_c\":%.3f,", tempMean, tempStddev);
-        P("\"crc_errors\":%s,\"power_on_reset\":%s},",
-          tempCrcError ? "true" : "false", tempPorDetected ? "true" : "false");
+        if (tempReadingCount > 0) P("],\"mean_c\":%.2f,\"stddev_c\":%.3f,", tempMean, tempStddev);
+        else P("],\"mean_c\":null,\"stddev_c\":null,");
+        P("\"read_errors\":%s,\"power_on_reset\":null,\"note\":\"Read failure cause is not distinguished\"},",
+          tempCrcError ? "true" : "false");
       }
       break;
 

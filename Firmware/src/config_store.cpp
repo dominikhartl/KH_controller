@@ -1,4 +1,5 @@
 #include "config_store.h"
+#include "storage_policy.h"
 #include <config.h>
 #include <EEPROM.h>
 
@@ -86,21 +87,36 @@ void ConfigStore::setVoltage7PH(float v) { prefs.putFloat("v7ph", v); }
 void ConfigStore::setVoltage10PH(float v) { prefs.putFloat("v10ph", v); }
 
 // KH calculation parameters
-float ConfigStore::getTitrationVolume() { return clampf(prefs.getFloat("tit_vol", 9.8), 1.0f, 100.0f); }
+static int pendingTitrationUnits = 0;
+int ConfigStore::getPendingTitrationCalUnits() { return pendingTitrationUnits; }
+void ConfigStore::setPendingTitrationCalUnits(int units) { pendingTitrationUnits = units >= 100 ? units : 0; }
+bool ConfigStore::savePendingTitrationCalibration(float volume) {
+  if (pendingTitrationUnits < 100 || !writeTitrationCalibration(prefs, pendingTitrationUnits, volume)) return false;
+  pendingTitrationUnits = 0;
+  return true;
+}
+float ConfigStore::getTitrationVolume() {
+  TitrationCalibration pair;
+  if (readTitrationCalibration(prefs, pair)) return pair.volume;
+  float value = prefs.getFloat("tit_vol", 9.8);
+  return std::isfinite(value) ? clampf(value, 1.0f, 100.0f) : 9.8f;
+}
 float ConfigStore::getCorrectionFactor() { return clampf(prefs.getFloat("corr_f", 1.0), 0.5f, 2.0f); }
 float ConfigStore::getHClMolarity() { return clampf(prefs.getFloat("hcl_mol", 0.024), 0.001f, 1.0f); }
 float ConfigStore::getHClVolume() { return prefs.getFloat("hcl_vol", 5000.0); }
 int ConfigStore::getCalUnits() {
-  // Floor at 100 to prevent division-by-zero from NVS corruption. Default 6000 if missing.
+  TitrationCalibration pair;
+  if (readTitrationCalibration(prefs, pair)) return pair.units;
+  // Legacy fallback.
   int v = prefs.getInt("cal_drops", 6000);
   return (v < 100) ? 6000 : v;
 }
 float ConfigStore::getFastTitrationPH() { return clampf(prefs.getFloat("fast_ph", FAST_TITRATION_PH_DEFAULT), 4.0f, 7.0f); }
-void ConfigStore::setTitrationVolume(float v) { prefs.putFloat("tit_vol", v); }
+void ConfigStore::setTitrationVolume(float v) { writeTitrationCalibration(prefs, getCalUnits(), v); }
 void ConfigStore::setCorrectionFactor(float v) { prefs.putFloat("corr_f", clampf(v, 0.5f, 2.0f)); }
 void ConfigStore::setHClMolarity(float v) { prefs.putFloat("hcl_mol", clampf(v, 0.001f, 1.0f)); }
 void ConfigStore::setHClVolume(float v) { prefs.putFloat("hcl_vol", v); }
-void ConfigStore::setCalUnits(int v) { prefs.putInt("cal_drops", v); }
+void ConfigStore::setCalUnits(int v) { writeTitrationCalibration(prefs, v, getTitrationVolume()); }
 void ConfigStore::setFastTitrationPH(float v) { prefs.putFloat("fast_ph", clampf(v, 4.0f, 7.0f)); }
 uint8_t ConfigStore::getEndpointMethod() { return prefs.getUChar("ep_method", 0); }
 void ConfigStore::setEndpointMethod(uint8_t m) { prefs.putUChar("ep_method", m); }
@@ -192,7 +208,8 @@ void ConfigStore::setKHEMAAlpha(float a)         { prefs.putFloat("kh_ema_a", cl
 float ConfigStore::getCrossValEMA()              { return prefs.getFloat("cv_ema", NAN); }
 void ConfigStore::setCrossValEMA(float v)        { prefs.putFloat("cv_ema", v); }
 
-// Gran slope-ratio baseline (tube-wear reference, re-captured after each pump cal)
+// Gran slope-ratio reference (relative chemistry/calibration/dosing diagnostic;
+// re-captured after each pump calibration, not a unique hardware-fault indicator)
 float ConfigStore::getSlopeRatioBase()           { return prefs.getFloat("sr_base", NAN); }
 void ConfigStore::setSlopeRatioBase(float v)     { prefs.putFloat("sr_base", v); }
 uint32_t ConfigStore::getSlopeRatioBaseTs()      { return prefs.getUInt("sr_base_ts", 0); }

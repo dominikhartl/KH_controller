@@ -47,17 +47,20 @@ bool granRegression(TitrationPoint* points, int nPoints,
 
 // Try Gran analysis with a specific pH window, including outlier removal.
 // Returns equivalence point in units, or NAN on failure.
+// outRetainedCount reports final fit count after exclusions (zero on failure).
 float tryGranWindow(TitrationPoint* points, int nPoints,
                     float sampleVol, float k,
                     float pHLow, float pHHigh,
                     float* outR2,
                     float* outSlope = nullptr,
                     float* outIntercept = nullptr,
-                    float* outEqSE = nullptr);
+                    float* outEqSE = nullptr, int* outRetainedCount = nullptr);
 
 // Determine equivalence point via Gran function linearization
 // Returns equivalence units, or NAN on failure. outR2 receives R² of fit.
 // outWinLow/outWinHigh receive the selected pH window bounds.
+// outRetainedCount is selected fit count after exclusions (zero on failure).
+// The propagated SE is conditional on selection; it excludes selection and device uncertainty.
 // If reasonBuf is non-null, writes failure reason on NAN return.
 float granAnalysis(TitrationPoint* points, int nPoints,
                    float sampleVol, float titVol, float calUnits,
@@ -66,7 +69,10 @@ float granAnalysis(TitrationPoint* points, int nPoints,
                    char* reasonBuf = nullptr, size_t reasonLen = 0,
                    float* outSlope = nullptr, float* outIntercept = nullptr,
                    GranWindowResult* windowResults = nullptr, int* nWindowResults = nullptr,
-                   float* outEqUnitsSE = nullptr);
+                   float* outEqUnitsSE = nullptr, int* outRetainedCount = nullptr);
+
+// Two-sided 95% Student-t critical value; NAN for nonpositive degrees of freedom.
+float studentT95Critical(int degreesOfFreedom);
 
 // Fallback: linear interpolation to find where pH crosses targetPH
 float interpolateAtPH(TitrationPoint* points, int nPoints, float targetPH);

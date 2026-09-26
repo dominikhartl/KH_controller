@@ -3,6 +3,8 @@
 #include <esp_task_wdt.h>
 #include <esp_log.h>
 #include <FS.h>
+#include <LittleFS.h>
+#include "operation_control.h"
 #include <ArduinoOTA.h>
 #include <config.h>
 #include <pins.h>
@@ -50,7 +52,24 @@ volatile uint32_t heapMin = UINT32_MAX;
 
 // Deferred command queue: WebSocket/MQTT sets the command, loop() executes it
 // This prevents long operations from blocking the AsyncTCP task
-static std::atomic<char> pendingCmd{0};
+static OperationControl operationControl;
+bool isDeviceBusy() { return operationControl.busy(); }
+bool tryBeginConfigMutation() { return operationControl.tryBegin(); }
+void endConfigMutation() { operationControl.finish(); }
+struct OperationLeaseEnd { ~OperationLeaseEnd() { operationControl.finish(); } };
+static bool rawMeasurementActive = false;
+static std::atomic<float> currentMeasurementTemperatureC{NAN};
+float getCurrentMeasurementTemperatureC() { return currentMeasurementTemperatureC.load(); }
+// ArduinoOTA.handle() may synchronously receive a whole image. Hold the same
+// lease as HTTP uploads so commands/config cannot start while flash is written.
+static void serviceOTA() {
+#ifdef KH_OTA_PASSWORD
+  if (operationControl.tryBegin()) {
+    OperationLeaseEnd release;
+    ArduinoOTA.handle();
+  }
+#endif
+}
 
 // AP mode flag: when true, loop() only processes DNS requests
 static bool apModeActive = false;
@@ -88,7 +107,7 @@ static void measurementYield() {
   }
   wifiManager.loop();
   mqttManager.loop();
-  ArduinoOTA.handle();
+  serviceOTA();
   esp_task_wdt_reset();  // Feed again after potentially blocking network I/O
   handlePendingWSClient();  // Process deferred WS connects during measurement
   static unsigned long lastBroadcast = 0;
@@ -117,7 +136,7 @@ char MQkhDeviation[50];
 // Long-running commands (measureKH, calibrate) must run on loopTask, not AsyncTCP.
 // WebSocket/MQTT handlers set pendingCmd; loop() picks it up.
 void queueCommand(char cmd) {
-  pendingCmd.store(cmd, std::memory_order_release);
+  operationControl.queue(cmd, []() { abortRequested = false; }); // initialize before consumer sees command
 }
 
 void publishMessage(const char* message);
@@ -151,6 +170,7 @@ void measureKHWithValidation();
 
 // Publish a finalized KH result to MQTT, config store, and history
 static void publishKHResult(const KHResult& r) {
+  if (r.rawRun || r.suspect || r.hardwareFault || !isfinite(r.khValue)) return;
   storeLastKHResult(r);
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.khValue);
     mqttManager.publish(MQkhValue, mqBuf, true); }
@@ -175,24 +195,18 @@ static void publishKHResult(const KHResult& r) {
     saveTitrationProgram(g_titrProgram, g_titrProgramLen);
   }
 
-  // Track the systematic Gran-vs-endpoint offset (chemistry: true eq pH ≈4.3
-  // vs fixed 4.5 endpoint). isSuspect() compares each run's cross-val diff
-  // against this baseline instead of the raw value. Runs with an acid-delivery
-  // anomaly (Gran slope out of band) are excluded — they would corrupt it.
-  bool slopeOk = isnan(r.granSlopeRatio) ||
-                 (r.granSlopeRatio >= GRAN_SLOPE_RATIO_MIN && r.granSlopeRatio <= GRAN_SLOPE_RATIO_MAX);
-  if (!isnan(r.crossValDiff) && slopeOk) {
+  // Accepted observations can establish a relative reference. Gran slope is
+  // affected by pH response, chemistry, fit window and delivery together;
+  // it cannot identify a pump fault or recalibrate delivery by itself.
+  if (isfinite(r.crossValDiff)) {
     float prev = configStore.getCrossValEMA();
     float ema = isnan(prev) ? r.crossValDiff : 0.2f * r.crossValDiff + 0.8f * prev;
     configStore.setCrossValEMA(ema);
   }
-
-  // Tube-wear reference: the first healthy run after each titration pump
-  // calibration defines the slope-ratio baseline; later drift from it tracks
-  // how far the tube's real-titration delivery has moved from calibration.
-  if (!isnan(r.granSlopeRatio) && slopeOk) {
-    if (isnan(configStore.getSlopeRatioBase()) ||
-        configStore.getSlopeRatioBaseTs() < configStore.getTitrationCalTimestamp()) {
+  uint32_t referenceAfter = max(configStore.getTitrationCalTimestamp(), configStore.getCalTimestamp());
+  if (isfinite(r.granSlopeRatio) && r.granSlopeRatio > 0) {
+    if (!isfinite(configStore.getSlopeRatioBase()) || configStore.getSlopeRatioBase() <= 0 ||
+        configStore.getSlopeRatioBaseTs() < referenceAfter) {
       configStore.setSlopeRatioBase(r.granSlopeRatio);
       configStore.setSlopeRatioBaseTs(ts);
     }
@@ -407,12 +421,7 @@ static bool isSuspect(const KHResult& r, const KHPrediction& pred, char* reasonB
     snprintf(reasonBuf, reasonLen, "Poor Gran fit (R²=%.3f)", r.granR2);
     return true;
   }
-  // Acid-delivery anomaly: Gran slope physically out of band (stall/air/siphon)
-  if (!isnan(r.granSlopeRatio) &&
-      (r.granSlopeRatio < GRAN_SLOPE_RATIO_MIN || r.granSlopeRatio > GRAN_SLOPE_RATIO_MAX)) {
-    snprintf(reasonBuf, reasonLen, "Acid delivery anomaly (Gran slope ratio %.2f)", r.granSlopeRatio);
-    return true;
-  }
+  // A Gran slope change is diagnostic, not a unique delivery-fault test.
   return false;
 }
 
@@ -447,69 +456,53 @@ static void publishDeviationAlert(const KHResult& r, const KHPrediction& pred) {
   mqttManager.publish(MQkhDeviation, buf, true);
 }
 
-// Measure KH with trend-based outlier detection and cross-validation checks
-void measureKHWithValidation() {
-  // Read recent timestamped history BEFORE measuring (so current measurement is not included)
-  uint32_t recentTs[30];
-  float recent[30];
-  int histCount = getRecentKHValuesWithTime(recentTs, recent, KH_OUTLIER_HISTORY_COUNT);
-  uint32_t now = (uint32_t)time(nullptr);
-  KHPrediction pred = predictKH(recentTs, recent, histCount, now);
-
-  KHResult r1 = measureKH();
-  if (isnan(r1.khValue)) return;  // measurement failed
-  storeLastKHResult(r1);  // store immediately so diagnostics always has data
-
-  char reason[128];
-  if (!isSuspect(r1, pred, reason, sizeof(reason))) {
-    publishKHResult(r1);
-    publishDeviationAlert(r1, pred);
-    return;
-  }
-
-  // Suspect measurement — re-measure
-  char buf[160];
-  snprintf(buf, sizeof(buf), "%s. Re-measuring...", reason);
-  publishMessage(buf);
-
-  KHResult r2 = measureKH();
-  if (isnan(r2.khValue)) {
-    publishMessage("Re-measurement failed, keeping first value");
-    publishKHResult(r1);
-    publishDeviationAlert(r1, pred);
-    return;
-  }
-
-  if (!isSuspect(r2, pred, reason, sizeof(reason))) {
-    snprintf(buf, sizeof(buf), "Re-measurement %.2f dKH accepted", r2.khValue);
-    publishMessage(buf);
-    publishKHResult(r2);
-    publishDeviationAlert(r2, pred);
-    return;
-  }
-
-  // Both suspect — pick closest to predicted value, else smaller cross-val diff
-  bool pickFirst;
-  if (!isnan(pred.predicted)) {
-    pickFirst = fabsf(r1.khValue - pred.predicted) <= fabsf(r2.khValue - pred.predicted);
-  } else {
-    float cv1 = isnan(r1.crossValDiff) ? 999.0f : r1.crossValDiff;
-    float cv2 = isnan(r2.crossValDiff) ? 999.0f : r2.crossValDiff;
-    pickFirst = cv1 <= cv2;
-  }
-
-  const KHResult& best = pickFirst ? r1 : r2;
-  snprintf(buf, sizeof(buf), "Both suspect. Using %.2f dKH (better of two)", best.khValue);
-  publishMessage(buf);
-  publishKHResult(best);
-  publishDeviationAlert(best, pred);
+// Append every completed/failed attempt separately from accepted control values.
+// No pruning here: uploading firmware never replaces measurement history.
+static void recordAttempt(const KHResult& r) {
+  storeLastKHResult(r);
+  if (!LittleFS.exists("/history")) LittleFS.mkdir("/history");
+  File f = LittleFS.open("/history/attempts.csv", "a");
+  if (f) {
+    f.printf("%u,%u,%.6f,%d,%d,%d,%.3f,%.5f,%.6f,%d,%lu,%.2f,%.0f\n",
+      (unsigned)time(nullptr), r.runId, r.khValue, r.rawRun, r.suspect,
+      r.hardwareFault, r.measurementTemp, r.granR2, r.granSlopeRatio,
+      r.phReversals, r.elapsedSec, configStore.getMixDelay()/1000.0f,
+      configStore.getDropVolumeUL());
+    f.close();
+  } else publishError("Could not save measurement attempt");
 }
+
+static void runSingleKH(bool raw) {
+  uint32_t recentTs[30]; float recent[30];
+  int count = getRecentKHValuesWithTime(recentTs, recent, KH_OUTLIER_HISTORY_COUNT);
+  KHPrediction pred = predictKH(recentTs, recent, count, (uint32_t)time(nullptr));
+  rawMeasurementActive = raw;
+  KHResult r = measureKH();
+  rawMeasurementActive = false;
+  r.rawRun = raw;
+  r.hardwareFault = r.hardwareFault || hasMotorFault();
+  char reason[128] = "";
+  r.suspect = !isfinite(r.khValue) || r.hardwareFault || isSuspect(r, pred, reason, sizeof(reason));
+  recordAttempt(r); // every attempt stays paired with its own curve and program
+  if (r.suspect) {
+    if (reason[0]) publishError(reason);
+    publishMessage("Measurement flagged; raw result retained, control value unchanged");
+  } else if (!raw) {
+    publishKHResult(r);
+  }
+  if (!raw && isfinite(r.khValue) && !r.hardwareFault) publishDeviationAlert(r, pred);
+  if (raw) publishMessage("Raw measurement complete; normal KH output unchanged");
+  broadcastState();
+}
+
+// A tank prediction flags observations; it must never select or replace them.
+void measureKHWithValidation() { runSingleKH(false); }
 
 // Precision Test: run N consecutive full measurement cycles, report SD
 static const int PRECISION_TEST_COUNT = 3;
 
 static void measureKHPrecisionTest() {
-  abortRequested = false;  // Clear any stale abort from a previous measurement
+  // New-operation cancellation reset belongs to the command lease acquisition.
   float results[PRECISION_TEST_COUNT];
   float resultHours[PRECISION_TEST_COUNT];  // completion time in hours since test start
   int validCount = 0;
@@ -528,15 +521,21 @@ static void measureKHPrecisionTest() {
     publishMessage(buf);
     broadcastProgress((i * 100) / PRECISION_TEST_COUNT);
 
+    rawMeasurementActive = true;
     KHResult r = measureKH();
-    if (isnan(r.khValue)) {
-      snprintf(buf, sizeof(buf), "Measurement %d/%d failed, skipping", i + 1, PRECISION_TEST_COUNT);
+    rawMeasurementActive = false;
+    r.rawRun = true;
+    r.hardwareFault = r.hardwareFault || hasMotorFault();
+    r.suspect = !isfinite(r.khValue) || r.hardwareFault;
+    recordAttempt(r);
+    if (r.hardwareFault || isAbortRequested()) return;
+    if (!isfinite(r.khValue)) {
+      snprintf(buf, sizeof(buf), "Measurement %d/%d failed; precision test stopped", i + 1, PRECISION_TEST_COUNT);
       publishError(buf);
-      continue;
+      return;
     }
 
-    // Publish and log like a normal measurement
-    publishKHResult(r);
+    // Raw experiments must not update the aquarium control value.
     resultHours[validCount] = (millis() - testStart) / 3600000.0f;
     results[validCount++] = r.khValue;
 
@@ -623,12 +622,16 @@ static void runMotorDiagnostic(char mode);
 static void runDispenseTest(char mode);
 
 void processPendingCommand() {
-  char cmd = pendingCmd.load(std::memory_order_acquire);
+  char cmd = operationControl.take();
   if (cmd == 0) return;
-  pendingCmd.store(0, std::memory_order_release);
-  abortRequested = false;  // Clear stale abort from previous command
+  OperationLeaseEnd release;
+  if (abortRequested) { publishMessage("Queued operation cancelled"); return; }
+  clearMotorFault();
 
   switch (cmd) {
+    case 'R':
+      runSingleKH(true);
+      break;
     case 'k':
       publishMessage("Measuring KH!");
       measureKHWithValidation();
@@ -651,8 +654,9 @@ void processPendingCommand() {
       broadcastState();
       break;
     case 'p': {
-      float pTemp = getWaterTemperatureC();
-      configStore.setMeasTempC(pTemp);
+      float pTemp = getMeasurementTemperatureC();
+      if (!isfinite(pTemp)) { publishError("Temperature sensor failed; pH test cancelled"); break; }
+      currentMeasurementTemperatureC = pTemp;
       updateNernstTempCorrection(pTemp);
       resetADCFilter();
       Serial.printf("Water temperature: %.1f °C%s\n", pTemp,
@@ -1023,6 +1027,8 @@ void calibrateSamplePump() {
 }
 
 void calibrateTitrationPump() {
+  // A failed new replay must not leave an older weighed-volume transaction staged.
+  configStore.setPendingTitrationCalUnits(0);
   // Replay the recorded step program of the last successful measurement (or the
   // embedded reference run if none is stored) so the dispensed volume reflects the
   // exact fast/Gran mode-mix a real measurement uses — each mode delivers a slightly
@@ -1092,7 +1098,7 @@ void calibrateTitrationPump() {
       measurementYield();
     }
     broadcastProgress(totalUnits > 0 ? (int)((long)units * 99 / totalUnits) : 99);
-    ArduinoOTA.handle();
+    serviceOTA();
 
     if (abortRequested) {
       publishMessage("Calibration aborted");
@@ -1105,10 +1111,17 @@ void calibrateTitrationPump() {
   }
 
   subtractHCl(units);
-  configStore.setCalUnits((int)totalUnits);   // weighed volume now maps to this count
+  if (!verifyTitrationDriver() || isAbortRequested()) {
+    units = 0;
+    digitalWrite(EN_PIN2, HIGH);
+    publishError("Calibration cancelled: aborted or driver status failed; prior calibration preserved");
+    broadcastProgress(100);
+    return;
+  }
+  configStore.setPendingTitrationCalUnits((int)totalUnits); // active calibration stays intact until weighed volume is submitted
   units = 0;
   digitalWrite(EN_PIN2, HIGH);
-  configStore.setTitrationCalTimestamp((uint32_t)time(nullptr));
+  // Calibration timestamp is committed with the weighed volume, not the replay.
 
   snprintf(buf, sizeof(buf),
            "Calibration done: dispensed %ld units (~%.2f mL). Weigh the acid and enter it as Titration Volume.",
@@ -1205,12 +1218,8 @@ static float computeConfidence(float granR2, bool usedGran, int nPoints,
                                 int phReversals, int granStepCount,
                                 float granSlopeRatio) {
   float score = 1.0f;
-  // Acid-delivery anomaly (Gran slope out of physical band): the KH value is
-  // built on a corrupted volume axis — heavy penalty
-  if (!isnan(granSlopeRatio) &&
-      (granSlopeRatio < GRAN_SLOPE_RATIO_MIN || granSlopeRatio > GRAN_SLOPE_RATIO_MAX)) {
-    score -= 0.3f;
-  }
+  // No absolute Gran slope penalty: the ratio is not a calibrated pump test.
+  (void)granSlopeRatio;
   // Gran R² — continuous: R²=0.99 → -0.20, R²=0.999 → -0.02
   if (usedGran && granR2 > 0) {
     score -= (1.0f - granR2) * 20.0f;
@@ -1266,8 +1275,14 @@ static int computeFastBatch(float currentPH, float thresholdPH, int batchMax, in
 KHResult measureKH() {
   KHResult result = {};
   result.khValue = NAN;
+  result.khGran = result.khEndpoint = result.khCI = NAN;
   result.crossValDiff = NAN;
   result.granSlopeRatio = NAN;
+  result.measurementTemp = NAN;
+  result.runId = (uint32_t)time(nullptr);
+  if (result.runId < MIN_VALID_EPOCH) result.runId = millis();
+  result.rawRun = rawMeasurementActive;
+  clearMotorFault();
 
   // Re-entrancy guard: prevent concurrent measurements
   if (isMeasuringKH) {
@@ -1275,15 +1290,24 @@ KHResult measureKH() {
     return result;
   }
   isMeasuringKH = true;
-  abortRequested = false;  // Clear any stale abort
+
+  // A failed attempt must not inherit the previous attempt's analysis curve.
+  TitrationPoint emptyAnalysis = {};
+  storeAnalysisPoints(&emptyAnalysis, 0);
 
   // Start a fresh titration-step recording for this run (persisted on success).
   g_titrProgramLen = 0;
   g_titrProgramTrunc = false;
 
   // Read water temperature from sensor (or use default if no sensor)
-  float waterTemp = getWaterTemperatureC();
-  configStore.setMeasTempC(waterTemp);
+  float waterTemp = getMeasurementTemperatureC();
+  if (!isfinite(waterTemp)) {
+    publishError("Temperature sensor failed; measurement cancelled");
+    isMeasuringKH = false; setMeasPhase(0);
+    return result;
+  }
+  currentMeasurementTemperatureC = waterTemp;
+  result.measurementTemp = waterTemp;
   updateNernstTempCorrection(waterTemp);  // Adjust calibration slopes for measurement temperature
   Serial.printf("Water temperature: %.1f °C%s\n", waterTemp,
                 hasTemperatureSensor() ? "" : " (default, no sensor)");
@@ -1308,8 +1332,14 @@ KHResult measureKH() {
   // calU / titV are reused below (tip-clear burst sizing, dilution compensation)
   float calU = (float)configStore.getCalUnits();
   float titV = configStore.getTitrationVolume();
-  if (titV <= 0 || calU <= 0) {
+  if (!isfinite(titV) || !isfinite(calU) || titV <= 0 || calU <= 0) {
     publishError("Error: invalid calibration or titration volume config");
+    isMeasuringKH = false; setMeasPhase(0);
+    return result;
+  }
+
+  if (configStore.getHClVolume() < configStore.getMaxAcidML() + 6.0f) {
+    publishError("Insufficient tracked acid supply for a full measurement");
     isMeasuringKH = false; setMeasPhase(0);
     return result;
   }
@@ -1381,12 +1411,12 @@ KHResult measureKH() {
       return result;
     }
     measurementYield();
-    if (abortRequested) { abortRequested = false; stopStirrer(); digitalWrite(EN_PIN2, HIGH); clearMultiWashContext(); publishError("Measurement aborted"); isMeasuringKH = false; setMeasPhase(0); return result; }
+    if (abortRequested) { stopStirrer(); digitalWrite(EN_PIN2, HIGH); clearMultiWashContext(); publishError("Measurement aborted"); isMeasuringKH = false; setMeasPhase(0); return result; }
     if (w < numWashes - 1) delay(1000);
   }
   clearMultiWashContext();
   measurementYield();
-  if (abortRequested) { abortRequested = false; stopStirrer(); digitalWrite(EN_PIN2, HIGH); publishError("Measurement aborted"); isMeasuringKH = false; setMeasPhase(0); return result; }
+  if (abortRequested) { stopStirrer(); digitalWrite(EN_PIN2, HIGH); publishError("Measurement aborted"); isMeasuringKH = false; setMeasPhase(0); return result; }
   delay(100);
   startStirrer();
   delay(STIRRER_WARMUP_MS);  // Wait for solution to homogenize
@@ -1455,7 +1485,7 @@ KHResult measureKH() {
 
   if (errorflag == 0) {
     startPH = pH;
-    configStore.setLastStartPH(startPH);
+    if (!rawMeasurementActive) configStore.setLastStartPH(startPH);
     broadcastState();
     mqttManager.loop();
 
@@ -1622,6 +1652,7 @@ KHResult measureKH() {
           errorflag = 1;
           break;
         }
+        units += stepVol;
         stepT0 = millis();  // dwell start: pump move complete
         { unsigned long mixEnd = millis() + cachedMixDelay;
           while (millis() < mixEnd) {
@@ -1641,6 +1672,7 @@ KHResult measureKH() {
           errorflag = 1;
           break;
         }
+        units += stepVol;
         stepT0 = millis();  // dwell start: pump move complete
         // First Gran-zone dose: probe is still settling from the fast/medium
         // phase exit. Give it extra mix time so this first Gran data point is read
@@ -1659,7 +1691,6 @@ KHResult measureKH() {
         waitForPHStabilization();
         measurePHStabilized(isExternalADCActive() ? cachedGranReadings : 20);
       }
-      units += stepVol;
       // Record this precise step (size + mode + non-pumping dwell) for calibration replay.
       recordTitrationStep(stepVol, curPhase, millis() - stepT0);
 
@@ -1745,12 +1776,13 @@ KHResult measureKH() {
         float exactUnits;
         bool usedGran = false;
         float eqUnitsSE = 0;
+        int retainedGranCount = 0;
 
         if (epMethod == 0) {
           // Gran mode: try Gran analysis, fall back to endpoint if it fails
           if (granCount >= MIN_GRAN_POINTS) {
             char granReason[64] = "";
-            exactUnits = granAnalysis(dataPoints, nPoints, samVol, titVol, calUnits, &granR2, &result.granWinLow, &result.granWinHigh, granReason, sizeof(granReason), &granSlope, &granIntercept, granWindows, &nGranWindows, &eqUnitsSE);
+            exactUnits = granAnalysis(dataPoints, nPoints, samVol, titVol, calUnits, &granR2, &result.granWinLow, &result.granWinHigh, granReason, sizeof(granReason), &granSlope, &granIntercept, granWindows, &nGranWindows, &eqUnitsSE, &retainedGranCount);
             if (!isnan(exactUnits)) {
               usedGran = true;
             } else {
@@ -1852,29 +1884,18 @@ KHResult measureKH() {
           float hclUsed = (exactUnits / calUnits) * titVol;
           float khValue = (hclUsed / samVol) * 2800.0f * hclMol * corrF;
 
-          // Acid-delivery sanity: the Gran slope beyond the equivalence point
-          // physically equals the effective acid normality in the chamber
-          // (≈0.56 × [HCl], see GRAN_SLOPE_RATIO_*). A collapsed slope means
-          // indicated acid never arrived (stall/lost steps, air in line) or
-          // was neutralized by inflow — the KH result is then inflated.
+          // Dimensionless relative diagnostic. Do not infer a unique cause or
+          // adjust KH/calibration from this quantity alone.
           if (usedGran && hclMol > 0) {
-            float kSlope = titVol / calUnits;             // mL per unit
-            float slopeML2 = granSlope / kSlope;          // F per mL
-            result.granSlopeRatio = slopeML2 / hclMol;
-            if (result.granSlopeRatio < GRAN_SLOPE_RATIO_MIN ||
-                result.granSlopeRatio > GRAN_SLOPE_RATIO_MAX) {
-              char sgBuf[128];
-              snprintf(sgBuf, sizeof(sgBuf),
-                       "Warning: Gran slope ratio %.2f (healthy %.2f-%.2f) - acid delivery anomaly, KH suspect",
-                       result.granSlopeRatio, GRAN_SLOPE_RATIO_MIN, GRAN_SLOPE_RATIO_MAX);
-              publishError(sgBuf);
-            }
+            float kSlope = titVol / calUnits;
+            result.granSlopeRatio = (granSlope / kSlope) / hclMol;
           }
 
-          // Compute 95% confidence interval from Gran regression SE
+          // Conditional 95% regression interval: selected fit and retained points.
+          // Does not include adaptive window/outlier selection or total device uncertainty.
           float khCI = NAN;
-          if (usedGran && eqUnitsSE > 0 && exactUnits > 0) {
-            khCI = 1.96f * eqUnitsSE * (khValue / exactUnits);
+          if (usedGran && eqUnitsSE >= 0 && exactUnits > 0 && retainedGranCount > 2) {
+            khCI = studentT95Critical(retainedGranCount - 2) * eqUnitsSE * (khValue / exactUnits);
           }
 
           // Interpolate pH at equivalence point
@@ -1987,13 +2008,13 @@ KHResult measureKH() {
 
   // Titration driver thermal check — the driver stays energized for the whole
   // titration (25+ min; longer on back-to-back precision-test runs). Overtemp
-  // means torque derating → lost steps → under-delivery (see Gran slope guard).
+  // flags a shutdown; neither software step count nor this register measures liquid delivery.
   if (isTMCDetected()) {
     uint32_t drv = getTitrateDrvStatus();
     if (drv & 0x2) {
-      publishError("Warning: titration driver OVERTEMP shutdown - steps were lost");
+      publishError("Warning: titration driver overtemperature shutdown observed");
     } else if (drv & 0x1) {
-      publishError("Warning: titration driver overtemp - torque derating (stall risk)");
+      publishError("Warning: titration driver overtemperature prewarning observed");
     }
   }
 
@@ -2050,8 +2071,18 @@ KHResult measureKH() {
     snprintf(doneBuf, sizeof(doneBuf), "Finished with errors (%lum %lus)", elapsed / 60, elapsed % 60);
   }
   publishMessage(doneBuf);
-  abortRequested = false;
+  // An abort during cleanup still invalidates the observation already computed.
+  if (abortRequested) {
+    result.khValue = NAN;
+    publishError("Measurement aborted; result invalid");
+  }
   setStabNoiseCaptureEnabled(true);  // Restore default for diagnostics/calibration/next run
+  result.hardwareFault = hasMotorFault();
+  if (result.hardwareFault) {
+    publishError("Motor/driver fault; measurement invalid");
+    result.khValue = NAN;
+  }
+  result.elapsedSec = (millis() - measStartMs) / 1000;
   isMeasuringKH = false; setMeasPhase(0);
   return result;
 }
@@ -2103,20 +2134,18 @@ void setup() {
   initStirrer();
   Serial.begin(115200);
 
-  // Detect TMC2209 stepper drivers (must be before initADC — IO35 is shared)
+  // Preferences must be open before driver mode settings are read.
+  configStore.begin();
   initTMCDrivers();
 
   // Configure PH_PIN (GPIO34) as analog input for internal ADC fallback
   // (when ADS1115 is present, initExternalADC() reconfigures it as RDY pin)
-  if (!isTMCDetected()) {
-    pinMode(PH_PIN, INPUT);
-  }
+  pinMode(PH_PIN, INPUT);
 
   // Initialize calibrated ADC
   initADC();
 
-  // Initialize config store (NVS) and migrate from EEPROM if needed
-  configStore.begin();
+  // Config store was initialized before the motor drivers.
   // Load device name from NVS (used by mDNS, MQTT, HA, OTA, web UI)
   configStore.getDeviceName(deviceName, sizeof(deviceName));
 
@@ -2131,7 +2160,7 @@ void setup() {
     if (mqttManager.isConnected()) {
       mqttManager.getClient().loop();
     }
-    ArduinoOTA.handle();
+    serviceOTA();
     // Lightweight state broadcast every 2s to keep WebSocket alive (browser watchdog = 15s)
     static unsigned long lastBroadcast = 0;
     if (millis() - lastBroadcast >= 2000) {
@@ -2223,6 +2252,9 @@ void setup() {
   // OTA setup
   ArduinoOTA.setPort(3232);
   ArduinoOTA.setHostname(deviceName);
+#ifdef KH_OTA_PASSWORD
+  ArduinoOTA.setPassword(KH_OTA_PASSWORD);
+#endif
   ArduinoOTA.onStart([]() {
     Serial.println("OTA Start");
   });
@@ -2240,7 +2272,9 @@ void setup() {
     else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
     else if (error == OTA_END_ERROR) Serial.println("End Failed");
   });
+#ifdef KH_OTA_PASSWORD
   ArduinoOTA.begin();
+#endif
 
   // Load pH calibration from NVS (use external ADC calibration if ADS1115 is active)
   if (isExternalADCActive()) {
@@ -2297,9 +2331,7 @@ void setup() {
     }
     if (isTMCDetected()) {
       publishMessage("TMC2209 stepper drivers active");
-      if (!isExternalADCActive() && !isEZOActive()) {
-        publishError("TMC2209 uses IO35 for DIAG — pH requires ADS1115 or EZO");
-      }
+
     }
     initTemperature();
   }
@@ -2307,6 +2339,9 @@ void setup() {
   // Scheduler with NTP
   scheduler.begin();
   scheduler.onMeasurementDue([]() {
+    if (!operationControl.tryBegin()) return;
+    OperationLeaseEnd release;
+    abortRequested = false; // New accepted scheduled operation; prior cancellation was observed.
     setLoopHint("sched:measure");
     mqttManager.publish(MQmsg, "Scheduled measurement starting");
     measureKHWithValidation();
@@ -2354,7 +2389,7 @@ void loop() {
     if (millis() - lastOTA >= 1000) {
       lastOTA = millis();
       setLoopHint("ota.handle");
-      ArduinoOTA.handle();
+      serviceOTA();
     }
   }
   setLoopHint("scheduler");
@@ -2424,9 +2459,7 @@ void loop() {
   if (millis() - lastWsPing > 15000) {
     lastWsPing = millis();
     setLoopHint("ws.ping");
-    for (auto& c : ws.getClients()) {
-      if (c.status() == WS_CONNECTED && c.canSend()) c.ping();
-    }
+    ws.pingAll();
   }
 
   // Track heap watermark with low-heap warning

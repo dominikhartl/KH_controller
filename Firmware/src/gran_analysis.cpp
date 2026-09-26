@@ -111,7 +111,8 @@ float tryGranWindow(TitrationPoint* points, int nPoints,
                     float* outR2,
                     float* outSlope,
                     float* outIntercept,
-                    float* outEqSE) {
+                    float* outEqSE, int* outRetainedCount) {
+  if (outRetainedCount) *outRetainedCount = 0;
   bool excluded[MAX_TITRATION_POINTS];
   for (int i = 0; i < nPoints; i++) excluded[i] = false;
 
@@ -175,6 +176,7 @@ float tryGranWindow(TitrationPoint* points, int nPoints,
                 + 2.0f * eqUnits * s2inv * covSI;
     *outEqSE = (varEq > 0) ? sqrtf(varEq) : 0;
   }
+  if (outRetainedCount) *outRetainedCount = count;
   return eqUnits;
 }
 
@@ -185,7 +187,8 @@ float granAnalysis(TitrationPoint* points, int nPoints,
                    char* reasonBuf, size_t reasonLen,
                    float* outSlope, float* outIntercept,
                    GranWindowResult* windowResults, int* nWindowResults,
-                   float* outEqUnitsSE) {
+                   float* outEqUnitsSE, int* outRetainedCount) {
+  if (outRetainedCount) *outRetainedCount = 0;
   auto fail = [&](const char* reason) -> float {
     if (reasonBuf && reasonLen > 0) snprintf(reasonBuf, reasonLen, "%s", reason);
     return NAN;
@@ -269,14 +272,16 @@ float granAnalysis(TitrationPoint* points, int nPoints,
   float bestSlope = 0, bestIntercept = 0;
   float bestEqSE = 0;
   int winCount = 0;
+  int bestRetainedCount = 0;
 
   for (int lb = 0; lb < nLower; lb++) {
     for (int b = 0; b < nBounds; b++) {
       if (upperBounds[b] <= lowerBounds[lb]) continue;
       if (upperBounds[b] - lowerBounds[lb] < 0.15f) continue;
       float r2 = 0, s = 0, ic = 0, eqSE = 0;
+      int retainedCount = 0;
       float eq = tryGranWindow(points, nPoints, sampleVol, k,
-                               lowerBounds[lb], upperBounds[b], &r2, &s, &ic, &eqSE);
+                               lowerBounds[lb], upperBounds[b], &r2, &s, &ic, &eqSE, &retainedCount);
       if (windowResults && winCount < MAX_GRAN_WINDOWS) {
         windowResults[winCount] = {lowerBounds[lb], upperBounds[b], r2, !isnan(eq), eq, eqSE};
         winCount++;
@@ -301,6 +306,7 @@ float granAnalysis(TitrationPoint* points, int nPoints,
         bestSlope = s;
         bestIntercept = ic;
         bestEqSE = eqSE;
+        bestRetainedCount = retainedCount;
       }
     }
   }
@@ -313,6 +319,7 @@ float granAnalysis(TitrationPoint* points, int nPoints,
   if (outSlope) *outSlope = bestSlope;
   if (outIntercept) *outIntercept = bestIntercept;
   if (outEqUnitsSE) *outEqUnitsSE = bestEqSE;
+  if (outRetainedCount) *outRetainedCount = bestRetainedCount;
 
   if (outR2) {
     *outR2 = bestR2;
@@ -338,4 +345,23 @@ float interpolateAtPH(TitrationPoint* points, int nPoints, float targetPH) {
     }
   }
   return NAN;  // No crossing found
+}
+
+float studentT95Critical(int degreesOfFreedom) {
+  if (degreesOfFreedom <= 0) return NAN;
+  static const float t975[] = {
+    12.706205f,4.302653f,3.182446f,2.776445f,2.570582f,
+    2.446912f,2.364624f,2.306004f,2.262157f,2.228139f,
+    2.200985f,2.178813f,2.160369f,2.144787f,2.131450f,
+    2.119905f,2.109816f,2.100922f,2.093024f,2.085963f,
+    2.079614f,2.073873f,2.068658f,2.063899f,2.059539f,
+    2.055529f,2.051831f,2.048407f,2.045230f,2.042272f
+  };
+  if (degreesOfFreedom <= 30) return t975[degreesOfFreedom - 1];
+  // Cornish-Fisher expansion through 1/df^3; error < 1e-5 for df > 30.
+  const double z = 1.959963984540054;
+  const double z2 = z*z, inv = 1.0/degreesOfFreedom;
+  return (float)(z + z*(z2+1)*inv/4
+      + z*(5*z2*z2+16*z2+3)*inv*inv/96
+      + z*(3*z2*z2*z2+19*z2*z2+17*z2-15)*inv*inv*inv/384);
 }

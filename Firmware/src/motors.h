@@ -1,5 +1,11 @@
 #ifndef MOTORS_H
 #define MOTORS_H
+#include <stdint.h>
+
+bool hasMotorFault();
+void clearMotorFault();
+// Fresh status check at replay completion; false also covers unavailable UART feedback.
+bool verifyTitrationDriver();
 
 // Yield callback called periodically during long motor operations
 // to keep MQTT, OTA, WebSocket alive
@@ -22,7 +28,7 @@ void clearMultiWashContext();
 // Initialize FastAccelStepper engine and stepper objects — call once during setup
 void initMotors();
 
-// All motor functions return true on success, false on timeout
+// All motor functions return true on success, false on abort, command rejection, timeout or detected driver fault
 bool removeSample(int volume, float speedRpm);
 bool takeSample(int volume, float speedRpm);
 // Wash cycle (absolute revolution counts). scavengeRevs > 0 inserts a stir

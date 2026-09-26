@@ -2,6 +2,21 @@
 #define MEASUREMENT_H
 
 #include "gran_analysis.h"
+#include <stdint.h>
+
+// Passive observations; these do not identify the installed ADC model.
+struct ADCDiagnostics {
+  uint32_t attempts, completed, failures, lowNibbleNonzero, configMismatches;
+  uint32_t lastDurationUs, minDurationUs, maxDurationUs;
+  uint64_t totalDurationUs;
+  uint16_t requestedConfig, readbackConfig;
+  int16_t lastRaw;
+  uint16_t rawBitOr;
+  uint8_t recentCount, nextIndex;
+  int16_t recentRaw[32];
+  uint32_t recentDurationUs[32];
+};
+ADCDiagnostics getADCDiagnostics();
 
 // Measurement state - defined in measurement.cpp
 extern float voltage;

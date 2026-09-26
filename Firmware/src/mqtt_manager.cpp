@@ -52,6 +52,7 @@ void MQTTManager::loop() {
       wasConnected = false;
       if (onDisconnectCb) onDisconnectCb();
     }
+    ipResolved = false;
     wifiWasDown = true;
     return;
   }
@@ -80,6 +81,7 @@ void MQTTManager::loop() {
   // Detect transition from connected to disconnected
   if (wasConnected) {
     wasConnected = false;
+    ipResolved = false;
     Serial.println("MQTT disconnected");
     if (onDisconnectCb) onDisconnectCb();
   }
@@ -126,6 +128,7 @@ void MQTTManager::loop() {
     needsResubscribe = false;
     currentReconnectInterval = RECONNECT_INTERVAL_MS;
   } else {
+    ipResolved = false;
     Serial.print("MQTT connect failed, state: ");
     Serial.println(client.state());
     if (motorMode) {
@@ -142,6 +145,16 @@ void MQTTManager::loop() {
 }
 
 bool MQTTManager::tryConnect() {
+  // Refresh the broker address after a disconnect or failed connection.
+  // DNS/TCP can block, so defer all reconnect work until motor operations end.
+  if (motorMode) return false;
+  if (!ipResolved) {
+    IPAddress ip;
+    if (!WiFi.hostByName(mqttServerBuf, ip) || ip == IPAddress(0, 0, 0, 0)) return false;
+    cachedServerIP = ip;
+    ipResolved = true;
+    client.setServer(cachedServerIP, serverPort);
+  }
   // Load MQTT credentials from NVS (refreshed on each connect attempt)
   configStore.getMqttUsername(mqttUserBuf, sizeof(mqttUserBuf));
   configStore.getMqttPassword(mqttPassBuf, sizeof(mqttPassBuf));

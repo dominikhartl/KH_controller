@@ -192,11 +192,11 @@
         <h4>Titration Pump <span class="cal-age-badge" id="titration-cal-age"></span></h4>
         <button class="cmd-btn" data-cmd="t" style="margin-bottom:var(--s2)">Calibrate Titration Pump</button>
         <div class="config-grid">
-          <label>Calibration Revolutions
-            <input type="number" id="cfg-cal_drops" step="1" min="10" max="500">
+          <label>Active calibration revolutions
+            <input type="number" id="cfg-cal_drops" readonly title="Set by the completed replay and measured-volume submission">
           </label>
           <label>Measured Volume (mL)
-            <input type="number" id="cfg-titration_vol" step="0.1" min="0.1" max="50" placeholder="weighed mL">
+            <input type="number" id="cfg-titration_vol" step="0.1" min="1" max="100" placeholder="weighed mL">
             <span id="titration-cal-current" class="cfg-hint"></span>
           </label>
         </div>
@@ -333,10 +333,8 @@
           <label>Firmware (.bin)<input type="file" id="ota-firmware" accept=".bin"></label>
           <button class="cmd-btn" id="btn-upload-fw" style="margin-top:var(--s2)">Upload Firmware</button>
         </div>
-        <div class="ota-upload">
-          <label>Filesystem Image (.bin)<input type="file" id="ota-fs" accept=".bin"></label>
-          <button class="cmd-btn" id="btn-upload-fs" style="margin-top:var(--s2)">Upload Filesystem</button>
-        </div>
+        <label>Update password<input type="password" id="ota-password" autocomplete="off"></label>
+        <p class="cfg-hint">Firmware updates preserve measurement history. Web assets are updated individually through the authenticated asset endpoint.</p>
         <div id="ota-progress-section" style="display:none;margin-top:var(--s3)">
           <div class="progress-bar"><div class="progress-fill" id="ota-progress-fill"></div></div>
           <div class="progress-label" id="ota-progress-label">0%</div>
@@ -388,10 +386,11 @@
           <span class="probe-value" id="probe-cal-v">--</span>
         </div>
         <div class="probe-item">
-          <span class="probe-label">Tube (Gran slope)</span>
-          <span class="probe-value" id="probe-tube">--</span>
+          <span class="probe-label">Gran slope / reference drift</span>
+          <span class="probe-value" id="probe-gran-slope">--</span>
         </div>
       </div>
+      <p class="cfg-hint">Gran slope / acid molarity and its reference drift are relative diagnostics. Changes can reflect pH calibration, acid chemistry, dosing or the fit window; they do not uniquely identify pump or tube faults.</p>
       <div class="probe-charts">
         <div class="probe-chart-container"><canvas id="chart-efficiency"></canvas></div>
         <div class="probe-chart-container"><canvas id="chart-noise"></canvas></div>
@@ -461,6 +460,6 @@
   </footer>
 
   <script src="chart.min.js?v=3"></script>
-  <script src="app.js?v=54"></script>
+  <script src="app.js?v=55"></script>
 </body>
 </html>

@@ -5,6 +5,7 @@
 #include "mqtt_manager.h"
 #include "stirrer.h"
 #include "tmc_driver.h"
+#include "motor_schedule_policy.h"
 #include <pins.h>
 #include <config.h>
 
@@ -30,6 +31,41 @@ void clearMotorCrashHint() { motorCrashMagic = 0; }
 static FastAccelStepperEngine* pStepperEngine = nullptr;
 static FastAccelStepper* sampleStepper = nullptr;
 static FastAccelStepper* titrateStepper = nullptr;
+
+static bool motorFault = false;
+static bool driverChecked[2] = {false, false};
+static unsigned long driverCheckedAt[2] = {0, 0};
+bool hasMotorFault() { return motorFault; }
+void clearMotorFault() {
+  motorFault = false;
+  driverChecked[0] = driverChecked[1] = false;
+}
+
+// UART is rate-limited per driver, including across tiny titration moves.
+// Missing UART feedback is a monitoring failure, not a claimed physical shutdown.
+static bool checkDriver(FastAccelStepper* stepper, bool force = false) {
+  if (motorFault) return false;
+  if (!isTMCDetected()) return true; // Legacy non-UART hardware has no feedback.
+  const bool sample = stepper == sampleStepper;
+  const int i = sample ? 0 : 1;
+  if (!force && driverChecked[i] && millis()-driverCheckedAt[i] < 500) return true;
+  uint32_t status = 0;
+  const bool valid = readMotorDriverStatus(sample, status);
+  driverCheckedAt[i] = millis(); driverChecked[i] = true;
+  if (!valid || MotorSchedulePolicy::driverShutdown(status)) {
+    motorFault = true;
+    Serial.printf("Motor fault (%s): %s, DRV_STATUS=0x%08lX\n",
+                  sample ? "sample" : "titrate", valid ? "driver shutdown" : "UART status unavailable",
+                  (unsigned long)status);
+    return false;
+  }
+  return true;
+}
+
+bool verifyTitrationDriver() {
+  if (!titrateStepper) { motorFault = true; return false; }
+  return checkDriver(titrateStepper, true);
+}
 
 static inline uint32_t rpmToHz(float rpm) {
   return (uint32_t)(rpm * STEPS_PER_REVOLUTION / 60.0f + 0.5f);
@@ -90,11 +126,13 @@ void initMotors() {
   pStepperEngine->init(1);
 
   sampleStepper = pStepperEngine->stepperConnectToPin(STEP_PIN1);
+  if (!sampleStepper) { motorFault = true; return; }
   sampleStepper->setDirectionPin(DIR_PIN1);
   sampleStepper->setSpeedInHz(rpmToHz(MOTOR_TARGET_RPM));
   sampleStepper->setAcceleration(MOTOR_ACCEL_STEPS_S2);
 
   titrateStepper = pStepperEngine->stepperConnectToPin(STEP_PIN2);
+  if (!titrateStepper) { motorFault = true; return; }
   titrateStepper->setDirectionPin(DIR_PIN2);
   titrateStepper->setSpeedInHz(rpmToHz(TITRATION_RPM));
   titrateStepper->setAcceleration(MOTOR_ACCEL_STEPS_S2);
@@ -119,86 +157,64 @@ static bool waitForStepper(FastAccelStepper* stepper, unsigned long timeoutMs,
       if (pct != lastPct) { lastPct = pct; progressCb(pct); }
     }
 
-    if (abortCb && abortCb()) {
+    if (!checkDriver(stepper) || (abortCb && abortCb())) {
       stepper->forceStopAndNewPosition(stepper->getCurrentPosition());
       return false;
     }
     if (millis() - startTime > timeoutMs) {
+      motorFault = true;
       stepper->forceStopAndNewPosition(stepper->getCurrentPosition());
       return false;
     }
     delay(50);
   }
-  return true;
+  return !(abortCb && abortCb()) && checkDriver(stepper);
 }
 
-// Shared sample pump logic — direction is the only difference between remove and fill
-// Returns false on timeout/abort
-static bool runSamplePump(int volume, bool forward, float speedRpm) {
-  { char hint[48]; snprintf(hint, sizeof(hint), "%s %d revs",
-      forward ? "takeSample" : "removeSample", volume);
-    setCrashHint(hint); }
-  mqttManager.setMotorMode(true);  // Prevent blocking TCP connects during motor ops
+// Checks command acceptance and software pulse accounting only: this cannot
+// establish rotor motion, pump displacement, or liquid delivery.
+static bool executeMove(FastAccelStepper* stepper, int32_t steps,
+                        unsigned long timeout, bool progress = false) {
+  if (!stepper) { motorFault = true; return false; }
+  if ((abortCb && abortCb()) || !checkDriver(stepper)) return false;
+  int32_t start = stepper->getCurrentPosition();
+  int result = stepper->move(steps);
+  if (result != 0) { motorFault = true; return false; }
+  if (!waitForStepper(stepper, timeout, start, progress)) return false;
+  // Unsigned subtraction avoids signed overflow when the position wraps.
+  int32_t emitted = (int32_t)((uint32_t)stepper->getCurrentPosition() - (uint32_t)start);
+  bool ok = MotorSchedulePolicy::moveCompleted(result, false, false, motorFault, emitted, steps);
+  if (!ok) motorFault = true;
+  return ok;
+}
 
+static bool runSamplePump(int volume, bool forward, float speedRpm) {
+  if (!sampleStepper || volume < 0 || !isfinite(speedRpm) || speedRpm <= 0 ||
+      volume > INT32_MAX / STEPS_PER_REVOLUTION) { motorFault = true; return false; }
+  { char hint[48]; snprintf(hint, sizeof(hint), "%s %d revs", forward ? "takeSample" : "removeSample", volume); setCrashHint(hint); }
+  mqttManager.setMotorMode(true);
   digitalWrite(EN_PIN1, LOW);
   delay(MOTOR_ENABLE_DELAY_MS);
-
-  // Backlash compensation on direction reversal
+  bool ok = true;
   if (forward != lastSampleDirection) {
     sampleStepper->setSpeedInHz(rpmToHz(MOTOR_START_RPM));
     sampleStepper->setAcceleration(MOTOR_ACCEL_STEPS_S2);
-    sampleStepper->move(forward ? BACKLASH_COMPENSATION_STEPS : -BACKLASH_COMPENSATION_STEPS);
-    while (sampleStepper->isRunning()) { esp_task_wdt_reset(); if (yieldCb) yieldCb(); delay(5); }
+    ok = executeMove(sampleStepper, forward ? BACKLASH_COMPENSATION_STEPS : -BACKLASH_COMPENSATION_STEPS, SAMPLE_PUMP_TIMEOUT_MS);
   }
-  lastSampleDirection = forward;
-
-  int totalSteps = volume * STEPS_PER_REVOLUTION;
-  sampleStepper->setSpeedInHz(rpmToHz(speedRpm));
-  sampleStepper->setAcceleration(MOTOR_ACCEL_STEPS_S2);
-  int32_t startPos = sampleStepper->getCurrentPosition();
-  sampleStepper->move(forward ? totalSteps : -totalSteps);
-
-  // Dynamic timeout: 3× expected time or minimum SAMPLE_PUMP_TIMEOUT_MS, whichever is greater
-  unsigned long expectedMs = (unsigned long)((float)volume / speedRpm * 60000.0f);
-  unsigned long timeout = max((unsigned long)SAMPLE_PUMP_TIMEOUT_MS, expectedMs * 3UL);
-
-  unsigned long startTime = millis();
-  int lastPct = -1;
-  while (sampleStepper->isRunning()) {
-    esp_task_wdt_reset();
-    if (yieldCb) yieldCb();
-    if (abortCb && abortCb()) {
-      sampleStepper->forceStopAndNewPosition(sampleStepper->getCurrentPosition());
-      yieldingDelay(MOTOR_HOLD_MS);
-      digitalWrite(EN_PIN1, HIGH);
-      mqttManager.setMotorMode(false);
-      return false;
-    }
-    if (millis() - startTime > timeout) {
-      sampleStepper->forceStopAndNewPosition(sampleStepper->getCurrentPosition());
-      yieldingDelay(MOTOR_HOLD_MS);
-      digitalWrite(EN_PIN1, HIGH);
-      mqttManager.setMotorMode(false);
-      return false;
-    }
-    if (progressCb && washTotalVol > 0) {
-      int32_t stepsDone = abs(sampleStepper->getCurrentPosition() - startPos);
-      int revsDone = (int)(stepsDone / STEPS_PER_REVOLUTION);
-      int done = washBaseVol + revsDone;
-      int singlePct = (done * 100) / washTotalVol;
-      int pct = (multiWashTotal > 0) ? (multiWashIndex * 100 + singlePct) / multiWashTotal : singlePct;
-      if (pct != lastPct) { lastPct = pct; progressCb(pct); }
-    }
-    delay(50);
+  if (ok) {
+    lastSampleDirection = forward;
+    sampleStepper->setSpeedInHz(rpmToHz(speedRpm));
+    sampleStepper->setAcceleration(MOTOR_ACCEL_STEPS_S2);
+    unsigned long expectedMs = (unsigned long)((float)volume / speedRpm * 60000.0f);
+    unsigned long timeout = max((unsigned long)SAMPLE_PUMP_TIMEOUT_MS, expectedMs * 3UL);
+    int32_t steps = volume * STEPS_PER_REVOLUTION;
+    ok = executeMove(sampleStepper, forward ? steps : -steps, timeout, true);
   }
-  int32_t endPos = sampleStepper->getCurrentPosition();
-  int32_t actualSteps = abs(endPos - startPos);
-  bool ok = ((int)actualSteps >= totalSteps - 2);
-
   yieldingDelay(MOTOR_HOLD_MS);
+  if (!checkDriver(sampleStepper, true)) ok = false;
   digitalWrite(EN_PIN1, HIGH);
   mqttManager.setMotorMode(false);
-  return ok;
+  return ok && !(abortCb && abortCb());
 }
 
 bool removeSample(int volume, float speedRpm) {
@@ -254,6 +270,8 @@ bool washSampleVol(int removeRevs, int fillRevs, float speedRpm, int scavengeRev
 bool titrate(int volume, float speedRpm, bool noAccel, uint32_t accelOverride) {
   { char hint[48]; snprintf(hint, sizeof(hint), "titrate %d units", volume);
     setCrashHint(hint); }
+  if (!titrateStepper || volume < 0 || !isfinite(speedRpm) || speedRpm <= 0 ||
+      volume > INT32_MAX / MOTOR_STEPS_PER_UNIT) { motorFault = true; return false; }
   // Only add enable settle delay if motor wasn't already on
   if (digitalRead(EN_PIN2) != LOW) {
     digitalWrite(EN_PIN2, LOW);
@@ -270,10 +288,7 @@ bool titrate(int volume, float speedRpm, bool noAccel, uint32_t accelOverride) {
   } else {
     titrateStepper->setAcceleration(MOTOR_ACCEL_STEPS_S2);
   }
-  int32_t startPos = titrateStepper->getCurrentPosition();
-  titrateStepper->move(-totalSteps);  // DIR_PIN2=LOW direction = negative move
-
-  bool ok = waitForStepper(titrateStepper, TITRATION_TIMEOUT_MS, startPos);
+  bool ok = executeMove(titrateStepper, -totalSteps, TITRATION_TIMEOUT_MS);
 
   if (!ok) {
     Serial.println("ERROR: Titration stopped (timeout or abort)!");
@@ -295,11 +310,8 @@ void titrationAntiSuckback(int steps) {
   if (!titrateStepper || steps <= 0) return;
   titrateStepper->setSpeedInHz(rpmToHz(MOTOR_START_RPM));
   titrateStepper->setAcceleration(100000);
-  titrateStepper->move(steps);  // dispense is negative — positive reverses
-  unsigned long t0 = millis();
-  while (titrateStepper->isRunning() && millis() - t0 < 1000) {
-    esp_task_wdt_reset();
-    delay(2);
+  if (!executeMove(titrateStepper, steps, 1000) || !checkDriver(titrateStepper, true)) {
+    digitalWrite(EN_PIN2, HIGH);
   }
 }
 
@@ -311,6 +323,11 @@ bool motorRampTest(bool isSample, float startRPM, float maxRPM, float stepRPM,
   uint8_t enPin = isSample ? EN_PIN1 : EN_PIN2;
   FastAccelStepper* stepper = isSample ? sampleStepper : titrateStepper;
 
+  if (!stepper || !stoppedAtRPM || !isfinite(startRPM) || !isfinite(maxRPM) ||
+      !isfinite(stepRPM) || startRPM <= 0 || maxRPM < startRPM || stepRPM <= 0 ||
+      revsPerStep <= 0 || revsPerStep > INT32_MAX / STEPS_PER_REVOLUTION) {
+    motorFault = true; return false;
+  }
   *stoppedAtRPM = 0;
 
   mqttManager.setMotorMode(true);
@@ -322,40 +339,20 @@ bool motorRampTest(bool isSample, float startRPM, float maxRPM, float stepRPM,
 
     stepper->setSpeedInHz(rpmToHz(rpm));
     stepper->setAcceleration(accel > 0 ? accel : MOTOR_ACCEL_STEPS_S2);
-    int32_t startPos = stepper->getCurrentPosition();
     int totalSteps = revsPerStep * STEPS_PER_REVOLUTION;
-    stepper->move(-totalSteps);  // removal direction (both pumps wired so negative = removal)
-
-    // Wait for this step to complete
     unsigned long timeout = (unsigned long)((float)revsPerStep / rpm * 60000.0f * 3.0f) + 5000UL;
-    unsigned long startTime = millis();
-    while (stepper->isRunning()) {
-      esp_task_wdt_reset();
-      if (yieldCb) yieldCb();
-      if (abortCb && abortCb()) {
-        stepper->forceStopAndNewPosition(stepper->getCurrentPosition());
-        *stoppedAtRPM = rpm;
-        yieldingDelay(MOTOR_HOLD_MS);
-        digitalWrite(enPin, HIGH);
-        mqttManager.setMotorMode(false);
-        return false;
-      }
-      if (millis() - startTime > timeout) {
-        stepper->forceStopAndNewPosition(stepper->getCurrentPosition());
-        *stoppedAtRPM = rpm;
-        yieldingDelay(MOTOR_HOLD_MS);
-        digitalWrite(enPin, HIGH);
-        mqttManager.setMotorMode(false);
-        return false;
-      }
-      delay(50);
+    if (!executeMove(stepper, -totalSteps, timeout)) {
+      digitalWrite(enPin, HIGH);
+      mqttManager.setMotorMode(false);
+      return false;
     }
 
     *stoppedAtRPM = rpm;
   }
 
   yieldingDelay(MOTOR_HOLD_MS);
+  bool ok = checkDriver(stepper, true) && !(abortCb && abortCb());
   digitalWrite(enPin, HIGH);
   mqttManager.setMotorMode(false);
-  return true;
+  return ok;
 }

@@ -60,15 +60,15 @@ static float calBuf4 = DEFAULT_BUFFER_PH_4;
 static float calBuf7 = DEFAULT_BUFFER_PH_7;
 static float calBuf10 = DEFAULT_BUFFER_PH_10;
 
-// Nernst temperature correction factor: ratio of measurement temp to cal temp
-// slope_actual = slope_cal * T_meas(K) / T_cal(K)
+// Calibration coefficients are pH/mV: inverse Nernst temperature scaling.
 static float nernstTempFactor = 1.0f;
 
 void updateNernstTempCorrection(float measTempC) {
   float calTempC = configStore.getCalTempC();
   float tMeasK = 273.15f + measTempC;
   float tCalK  = 273.15f + calTempC;
-  nernstTempFactor = (tCalK > 0) ? tMeasK / tCalK : 1.0f;
+  nernstTempFactor = (isfinite(tMeasK) && isfinite(tCalK) && tMeasK > 0 && tCalK > 0)
+      ? tCalK / tMeasK : NAN;
 }
 
 // Convert voltage to pH using piecewise interpolation with Nernst temperature correction.
@@ -183,6 +183,7 @@ static bool ezoProbe() {
 
 // Read pH with temperature compensation. Returns NAN on error.
 float ezoReadPH(float tempC) {
+  if (!isfinite(tempC)) return NAN;
   for (int attempt = 0; attempt < 3; attempt++) {
     ezoPH.send_read_with_temp_comp(tempC);
     delay(EZO_READ_DELAY_MS);
@@ -315,8 +316,63 @@ static float emaValue = NAN;
 
 void resetADCFilter() { emaValue = NAN; }
 
+// Snapshot/update under a short lock: HTTP reads can run on the other core.
+static portMUX_TYPE adcDiagMux = portMUX_INITIALIZER_UNLOCKED;
+static ADCDiagnostics adcDiagnostics = {};
+ADCDiagnostics getADCDiagnostics() {
+  portENTER_CRITICAL(&adcDiagMux);
+  ADCDiagnostics result = adcDiagnostics;
+  portEXIT_CRITICAL(&adcDiagMux);
+  return result;
+}
+class ADCObservation {
+ public:
+  explicit ADCObservation(uint16_t requested) : started(micros()) {
+    portENTER_CRITICAL(&adcDiagMux);
+    ++adcDiagnostics.attempts;
+    adcDiagnostics.requestedConfig = requested;
+    portEXIT_CRITICAL(&adcDiagMux);
+  }
+  void config(uint16_t value, uint16_t requested) {
+    portENTER_CRITICAL(&adcDiagMux);
+    adcDiagnostics.readbackConfig = value;
+    if ((value & 0x7fff) != (requested & 0x7fff)) ++adcDiagnostics.configMismatches;
+    portEXIT_CRITICAL(&adcDiagMux);
+  }
+  void complete(int16_t raw) {
+    uint32_t duration = micros() - started;
+    portENTER_CRITICAL(&adcDiagMux);
+    auto& d = adcDiagnostics;
+    ++d.completed;
+    d.lastDurationUs = duration;
+    d.totalDurationUs += duration;
+    if (d.completed == 1 || duration < d.minDurationUs) d.minDurationUs = duration;
+    if (duration > d.maxDurationUs) d.maxDurationUs = duration;
+    d.lastRaw = raw;
+    d.rawBitOr |= (uint16_t)raw;
+    if (((uint16_t)raw & 15) != 0) ++d.lowNibbleNonzero;
+    d.recentRaw[d.nextIndex] = raw;
+    d.recentDurationUs[d.nextIndex] = duration;
+    d.nextIndex = (d.nextIndex + 1) % 32;
+    if (d.recentCount < 32) ++d.recentCount;
+    portEXIT_CRITICAL(&adcDiagMux);
+    done = true;
+  }
+  ~ADCObservation() {
+    if (!done) {
+      portENTER_CRITICAL(&adcDiagMux);
+      ++adcDiagnostics.failures;
+      portEXIT_CRITICAL(&adcDiagMux);
+    }
+  }
+ private:
+  uint32_t started;
+  bool done = false;
+};
+
 // Single ADS1115 conversion attempt (internal helper)
 static float readADS1115Once() {
+  ADCObservation observation(ADS_CONFIG_SINGLE_A0);
   // Start single-shot conversion
   Wire.beginTransmission(ADS1115_I2C_ADDR);
   Wire.write(ADS_REG_CONFIG);
@@ -334,6 +390,7 @@ static float readADS1115Once() {
     if (Wire.endTransmission() != 0) return NAN;
     if (Wire.requestFrom((uint8_t)ADS1115_I2C_ADDR, (uint8_t)2) != 2) return NAN;
     uint16_t cfg = ((uint16_t)Wire.read() << 8) | Wire.read();
+    observation.config(cfg, ADS_CONFIG_SINGLE_A0);
     if (cfg & 0x8000) break;  // OS=1 means conversion complete
   }
   if (millis() - t0 >= 150) return NAN;  // conversion timeout
@@ -345,7 +402,8 @@ static float readADS1115Once() {
 
   if (Wire.requestFrom((uint8_t)ADS1115_I2C_ADDR, (uint8_t)2) != 2) return NAN;
   if (Wire.available() < 2) return NAN;
-  int16_t raw = ((int16_t)Wire.read() << 8) | Wire.read();
+  int16_t raw = (int16_t)(((uint16_t)Wire.read() << 8) | Wire.read());
+  observation.complete(raw);
 
   // Single-ended config (AIN0 vs GND): raw is always non-negative in normal operation.
   // raw < 0 indicates an I2C bit-glitch; raw == INT16_MAX indicates PGA saturation.
@@ -387,11 +445,9 @@ static float readADCTrimmed(int nSamples, int interSampleDelayMs) {
     if (adsActive()) {
       sample = readADS1115MilliVolts();
       // ADS1115 conversion time (~62ms at 16 SPS) provides inherent filtering
-    } else if (!isTMCDetected()) {
+    } else {
       sample = (float)analogReadMilliVolts(PH_PIN);
       delay(interSampleDelayMs);
-    } else {
-      return NAN;  // TMC owns DIAG pins; no analog pH without ADS1115
     }
     if (!isnan(sample)) {
       adcBuf[valid++] = sample;
@@ -412,10 +468,8 @@ static float readADCTrimmed(int nSamples, int interSampleDelayMs) {
 }
 
 void initADC() {
-  if (!isTMCDetected()) {
-    analogSetPinAttenuation(PH_PIN, ADC_11db);
-    analogReadMilliVolts(PH_PIN);  // Dummy read to prime SAR ADC
-  }
+  analogSetPinAttenuation(PH_PIN, ADC_11db);
+  analogReadMilliVolts(PH_PIN);  // GPIO34 is independent of TMC UART18/19
   adc_power_acquire();  // Keep ADC powered for any ADC usage
 }
 
@@ -702,7 +756,8 @@ static void waitForStabilization() {
 
   // EZO pH: stabilize in pH domain (readings already filtered by EZO internally)
   if (ezoActive()) {
-    float tempC = hasTemperatureSensor() ? getWaterTemperatureC() : configStore.getMeasTempC();
+    ezoStabCount = 0;  // Invalidate before any early error return
+    float tempC = getMeasurementTemperatureC();
     static const int MAX_STAB_READINGS = 10;  // 900ms per read × 10 = 9s max
     float stabReadings[MAX_STAB_READINGS];
     int nReadings = 0;
@@ -716,8 +771,16 @@ static void waitForStabilization() {
     while (millis() - start < (unsigned long)stabilizationTimeoutMs) {
       esp_task_wdt_reset();
       float curr = ezoReadPH(tempC);
-      if (isnan(curr)) continue;
-      if (nReadings < MAX_STAB_READINGS) stabReadings[nReadings++] = curr;
+      if (!isfinite(curr)) {
+        goodCount = 0; prev = NAN; nReadings = 0;
+        if (stabYieldCallback) stabYieldCallback();
+        continue;
+      }
+      if (nReadings == MAX_STAB_READINGS) {
+        for (int i = 1; i < MAX_STAB_READINGS; ++i) stabReadings[i - 1] = stabReadings[i];
+        --nReadings;
+      }
+      stabReadings[nReadings++] = curr;
       if (fabsf(curr - prev) < EZO_STAB_THRESHOLD) {
         goodCount++;
         if (goodCount >= 2) { converged = true; break; }
@@ -731,9 +794,9 @@ static void waitForStabilization() {
     }
     // Carry converged readings into next measurePHCore() call
     ezoStabCount = 0;
-    if (converged && nReadings >= 2) {
-      // Keep last few converged readings (they proved stability)
-      int startIdx = (nReadings > 4) ? nReadings - 4 : 0;
+    if (converged && nReadings >= 3) {
+      // Two stable differences prove exactly three consecutive samples.
+      int startIdx = nReadings - 3;
       for (int i = startIdx; i < nReadings; i++) {
         ezoStabReadings[ezoStabCount++] = stabReadings[i];
       }
@@ -862,6 +925,8 @@ static void measurePHCore(int nreadings) {
   int validReadings = 0;
 
   if (ezoActive()) {
+    float tempC = getMeasurementTemperatureC();
+    if (!isfinite(tempC)) { ezoStabCount = 0; pH = NAN; return; }
     // EZO returns pH directly — no voltage conversion needed
     // Incorporate converged readings from prior stabilization (zero time cost)
     for (int i = 0; i < ezoStabCount; i++) {
@@ -869,7 +934,6 @@ static void measurePHCore(int nreadings) {
     }
     ezoStabCount = 0;
 
-    float tempC = hasTemperatureSensor() ? getWaterTemperatureC() : configStore.getMeasTempC();
     int maxReadings = (nreadings > 7) ? 7 : nreadings;  // Each read is 900ms
     for (int t = 0; t < maxReadings; t++) {
       float reading = ezoReadPH(tempC);
@@ -924,7 +988,7 @@ void measurePHFast(int nreadings) {
 
   if (ezoActive()) {
     // EZO: 2 reads max for fast mode (1.8s)
-    float tempC = hasTemperatureSensor() ? getWaterTemperatureC() : configStore.getMeasTempC();
+    float tempC = getMeasurementTemperatureC();
     int maxReadings = (nreadings > 2) ? 2 : nreadings;
     for (int t = 0; t < maxReadings; t++) {
       float reading = ezoReadPH(tempC);
@@ -997,6 +1061,7 @@ int16_t readADS1115RawDiag(uint8_t muxBits, uint8_t drBits) {
                   | ((uint16_t)(drBits & 0x07) << 5)    // DR
                   | 0x00;                   // COMP_QUE=00
 
+  ADCObservation observation(config);
   Wire.beginTransmission(ADS1115_I2C_ADDR);
   Wire.write(ADS_REG_CONFIG);
   Wire.write((uint8_t)(config >> 8));
@@ -1017,6 +1082,7 @@ int16_t readADS1115RawDiag(uint8_t muxBits, uint8_t drBits) {
     if (Wire.endTransmission() != 0) return INT16_MIN;
     if (Wire.requestFrom((uint8_t)ADS1115_I2C_ADDR, (uint8_t)2) != 2) return INT16_MIN;
     uint16_t cfg = ((uint16_t)Wire.read() << 8) | Wire.read();
+    observation.config(cfg, config);
     if (cfg & 0x8000) break;  // OS=1 means conversion complete
   }
   if (millis() - t0 >= maxWaitMs) return INT16_MIN;
@@ -1027,7 +1093,8 @@ int16_t readADS1115RawDiag(uint8_t muxBits, uint8_t drBits) {
 
   if (Wire.requestFrom((uint8_t)ADS1115_I2C_ADDR, (uint8_t)2) != 2) return INT16_MIN;
   if (Wire.available() < 2) return INT16_MIN;
-  int16_t raw = ((int16_t)Wire.read() << 8) | Wire.read();
+  int16_t raw = (int16_t)(((uint16_t)Wire.read() << 8) | Wire.read());
+  observation.complete(raw);
   return raw;
 }
 

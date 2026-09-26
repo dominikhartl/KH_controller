@@ -318,6 +318,7 @@
     // Measuring state sync — shows/hides Abort button for all clients
     if (d.measuring != null) {
       setMeasuringMode(!!d.measuring);
+      if (d.busy != null) setBusyControls(d.busy);
       if (!!d.measuring) showLiveBanner(true, 'KH');
       else showLiveBanner(false);
     }
@@ -381,7 +382,7 @@
       setInput('cfg-fast_phase_rpm', d.config.fast_phase_rpm);
       setInput('cfg-sample_pump_rpm', d.config.sample_pump_rpm);
       setText('sample-cal-current', d.config.sample_cal_vol > 0 ? '(current: ' + d.config.sample_cal_vol.toFixed(1) + ' mL)' : '');
-      setText('titration-cal-current', d.config.titration_vol > 0 ? '(current: ' + d.config.titration_vol.toFixed(2) + ' mL)' : '');
+      setText('titration-cal-current', d.config.pending_titration_units > 0 ? 'Pending replay: ' + (d.config.pending_titration_units / 100) + ' revs — submit measured volume to apply' : (d.config.titration_vol > 0 ? '(current: ' + d.config.titration_vol.toFixed(2) + ' mL)' : ''));
       setInput('cfg-fill_brst_n', d.config.fill_brst_n);
       setInput('cfg-fill_pls_n', d.config.fill_pls_n);
       setInput('cfg-max_acid_ml', d.config.max_acid_ml);
@@ -555,22 +556,9 @@
       calVEl.innerHTML = fmt(p.v4) + ' / ' + fmt(p.v7) + ' / ' + fmt(p.v10) + ' <small>mV</small>';
     }
 
-    // Tube state from Gran slope ratio: value + drift vs post-calibration baseline
-    var tubeEl = document.getElementById('probe-tube');
-    if (tubeEl) {
-      if (p.tubeRatio != null && !isNaN(p.tubeRatio)) {
-        var t = p.tubeRatio.toFixed(2);
-        if (p.tubeDriftPct != null && !isNaN(p.tubeDriftPct)) {
-          t += ' <small>(' + (p.tubeDriftPct >= 0 ? '+' : '') + p.tubeDriftPct.toFixed(1) + '% vs base)</small>';
-        }
-        tubeEl.innerHTML = t;
-        var drift = Math.abs(p.tubeDriftPct || 0);
-        tubeEl.style.color = (p.tubeRatio < 0.8 || p.tubeRatio > 1.3) ? '#ff453a'
-                           : (drift > 5) ? '#ff9f0a' : '';
-      } else {
-        tubeEl.textContent = '--';
-      }
-    }
+    // Relative slope/reference drift; no unsupported hardware-health threshold.
+    var slopeEl = document.getElementById('probe-gran-slope');
+    if (slopeEl) slopeEl.textContent = granSlopeDisplay(p);
 
     // pH calibration mV per column
     var fmv = function(v) { return (isNaN(v) || v === 0) ? '--' : v.toFixed(0) + ' mV'; };
@@ -666,25 +654,28 @@
     noiseChart.update();
   }
 
-  // Gran slope ratio per run (index 11): in-situ acid-delivery gauge.
-  // Stable = healthy tube; drift from the post-calibration baseline = wear;
-  // outside 0.80-1.30 = delivery anomaly (stall/air).
+  function granSlopeDisplay(p) {
+    if (!Number.isFinite(p.granSlopeRatio) || p.granSlopeRatio <= 0) return '--';
+    var text = p.granSlopeRatio.toFixed(3);
+    if (Number.isFinite(p.granSlopeDriftPct)) {
+      text += ' (' + (p.granSlopeDriftPct >= 0 ? '+' : '') + p.granSlopeDriftPct.toFixed(1) + '% vs reference)';
+    } else text += ' (reference unavailable)';
+    return text;
+  }
+
+  // Per-run Gran slope / acid molarity. Interpret alongside calibration and chemistry.
   function renderSlopeTrend() {
     if (!slopeChart) return;
-    if (!granHistoryData || granHistoryData.length < 1) return;
     var data = [];
-    for (var i = 0; i < granHistoryData.length; i++) {
+    for (var i = 0; granHistoryData && i < granHistoryData.length; i++) {
       var sr = granHistoryData[i][11];
-      if (sr > 0) data.push([granHistoryData[i][0], sr]);
+      if (Number.isFinite(sr) && sr > 0) data.push([granHistoryData[i][0], sr]);
     }
-    if (data.length === 0) return;
     slopeChart.data.datasets[0].data = data.map(function(e) { return {x: e[0], y: e[1]}; });
-    var last = data[data.length - 1][1];
-    var sColor = (last >= 0.8 && last <= 1.3) ? '#30d158' : '#ff453a';
-    slopeChart.data.datasets[0].borderColor = sColor;
-    slopeChart.data.datasets[0].pointBackgroundColor = sColor;
-    slopeChart.options.scales.x.min = data[0][0];
-    slopeChart.options.scales.x.max = data[data.length - 1][0];
+    slopeChart.data.datasets[0].borderColor = '#64a8ff';
+    slopeChart.data.datasets[0].pointBackgroundColor = '#64a8ff';
+    slopeChart.options.scales.x.min = data.length ? data[0][0] : undefined;
+    slopeChart.options.scales.x.max = data.length ? data[data.length - 1][0] : undefined;
     slopeChart.update();
   }
 
@@ -1098,8 +1089,8 @@
     if (slopeCanvas) {
       slopeChart = new Chart(slopeCanvas, {
         type: 'scatter',
-        data: { datasets: [{ data: [], borderColor: '#30d158', borderWidth: 2, pointRadius: 3, pointBackgroundColor: '#30d158', showLine: true, tension: 0.1 }] },
-        options: probeChartOpts('Gran Slope Ratio (tube state)', '')
+        data: { datasets: [{ data: [], borderColor: '#64a8ff', borderWidth: 2, pointRadius: 3, pointBackgroundColor: '#64a8ff', showLine: true, tension: 0.1 }] },
+        options: probeChartOpts('Gran slope / acid molarity', '')
       });
     }
 
@@ -1259,6 +1250,12 @@
 
   // Only the KH button toggles to "Abort" during a measurement. pH measurements
   // are short and don't need an abort affordance, so the pH button is left alone.
+  function setBusyControls(busy) {
+    document.querySelectorAll('[id^="cfg-"], [data-cmd], #btn-upload-fw').forEach(function(el) {
+      el.disabled = el.getAttribute('data-cmd') === 'abort' ? false : !!busy;
+    });
+  }
+
   function setMeasuringMode(active) {
     isMeasuring = !!active;
     if (!active) measPhase = 0;  // reset so updateProgress falls back to non-measurement path
@@ -1389,14 +1386,7 @@
         if (key === 'mqtt_pass' && inp.value === '********') return;
         var val = (inp.type === 'text' || inp.type === 'password') ? inp.value : parseFloat(inp.value);
         if (typeof val === 'number' && isNaN(val)) return;
-        // Convert revolutions back to internal units for titration calibration
-        if (key === 'cal_drops') {
-          val = Math.round(val * 100);
-          if (_initCalDropsRevs !== null && parseFloat(inp.value) !== _initCalDropsRevs) {
-            alert('Titration calibration revolutions changed \u2014 please recalibrate the titration pump.');
-            _initCalDropsRevs = parseFloat(inp.value);
-          }
-        }
+        if (key === 'cal_drops') return; // Replay units are committed with volume.
         if (key === 'sample_cal_revs') {
           if (_initSampleCalRevs !== null && val !== _initSampleCalRevs) {
             alert('Sample calibration revolutions changed \u2014 please recalibrate the sample pump.');
@@ -1880,6 +1870,8 @@
       var formData = new FormData();
       formData.append('file', file);
       xhr.open('POST', '/api/update?type=' + type);
+      var password = document.getElementById('ota-password').value;
+      xhr.setRequestHeader('Authorization', 'Basic ' + btoa('admin:' + password));
       xhr.send(formData);
     }
 
@@ -1888,11 +1880,7 @@
       uploadFile('ota-firmware', 'firmware');
     });
 
-    var btnFs = document.getElementById('btn-upload-fs');
-    if (btnFs) btnFs.addEventListener('click', function() {
-      if (!confirm('Upload filesystem image? This will overwrite the existing filesystem including history data. Export history first!')) return;
-      uploadFile('ota-fs', 'filesystem');
-    });
+
   }
 
   // ============================================================

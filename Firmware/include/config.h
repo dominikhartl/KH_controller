@@ -11,7 +11,7 @@ static const int mqtt_port = 1883;
 // Default device name (used as MQTT topic prefix / hostname)
 // Runtime name is stored in NVS and loaded into global `deviceName` at boot
 static const char DEFAULT_DEVICE_NAME[] = "KHpro";
-static const char FW_VERSION[] = "0.5";
+static const char FW_VERSION[] = "0.6.0-repeatability";
 // Build timestamp — the only reliable way to tell WHICH build is deployed
 // (FW_VERSION is rarely bumped). Shown in /api/diagnostics and the boot message.
 static const char FW_BUILD[] = __DATE__ " " __TIME__;
@@ -109,17 +109,6 @@ static const float HCL_LOW_THRESHOLD_ML = 300.0;
 static const float MIN_START_PH_DEFAULT = 7.5f;    // Minimum acceptable starting pH (saltwater)
 static const float CARRYOVER_RETRY_PH = 7.0f;      // Below this: hard error; above but below min: retry
 static const float POST_WASH_PH_THRESHOLD = 6.0f;  // Warn if post-wash pH is below this
-
-// Gran slope sanity band, applied to the slope of the SELECTED fit window.
-// Beyond the equivalence point dF/dV ≈ acid normality; in the selected window
-// (pH ~3.5-4.1) the empirical ratio slope/[HCl] is ≈1.03 on healthy runs
-// (activity/sulfate effects offset by sub-pH-4 calibration extrapolation —
-// measured 1.03/1.04 on healthy runs, 0.51 on the 2026-06-10 stall run).
-// A collapsed ratio means part of the indicated acid never neutralized
-// anything — motor stall/lost steps, air in the titration line, or inflow.
-// NOTE: this is the windowed slope; a whole-curve fit gives ~0.56 instead.
-static const float GRAN_SLOPE_RATIO_MIN = 0.80f;
-static const float GRAN_SLOPE_RATIO_MAX = 1.30f;
 
 // Gran transformation endpoint detection
 static const float GRAN_REGION_PH       = 5.0f;  // Points below this used for Gran regression

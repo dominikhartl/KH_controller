@@ -1,0 +1,17 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(require('node:path').join(__dirname, '../../data/www/app.js'), 'utf8');
+const start = source.indexOf('  function granSlopeDisplay(');
+assert(start >= 0, 'production Gran slope display helper exists');
+const end = source.indexOf('\n  }', start) + 4;
+const context = {};
+vm.createContext(context);
+vm.runInContext(source.slice(start, end), context);
+assert.equal(context.granSlopeDisplay({granSlopeRatio:0.557, granSlopeDriftPct:0}), '0.557 (+0.0% vs reference)');
+assert.equal(context.granSlopeDisplay({granSlopeRatio:0.54, granSlopeDriftPct:-3.1}), '0.540 (-3.1% vs reference)');
+assert.equal(context.granSlopeDisplay({granSlopeRatio:0.69, granSlopeDriftPct:null}), '0.690 (reference unavailable)');
+assert.equal(context.granSlopeDisplay({granSlopeRatio:null}), '--');
+assert.equal(context.granSlopeDisplay({granSlopeRatio:Infinity}), '--');
+assert.equal(context.granSlopeDisplay({}), '--');
+console.log('Gran slope UI tests passed');

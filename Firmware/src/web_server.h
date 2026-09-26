@@ -7,6 +7,11 @@
 struct GranWindowResult;
 
 struct KHResult {
+  uint32_t runId;
+  bool rawRun;
+  bool suspect;
+  bool hardwareFault;
+  float measurementTemp;
   float khValue;       // NAN on error (selected method's result)
   float khGran;        // Gran KH (NAN if unavailable)
   float khEndpoint;    // Fixed-pH endpoint KH (NAN if unavailable)
@@ -31,7 +36,7 @@ struct KHResult {
   float maxNoiseMv;    // Peak noise StdDev across all stabilizations
   int highNoiseCount;  // Count of stabilizations with noise > PROBE_NOISE_GOOD_MV
   float khCI;          // ±dKH 95% confidence interval from Gran regression
-  float granSlopeRatio; // Gran slope ÷ HCl molarity (healthy ≈0.56); NAN if no Gran
+  float granSlopeRatio; // Gran slope / HCl molarity; relative diagnostic, NAN if no Gran
 };
 
 void storeLastKHResult(const KHResult& r);
@@ -84,5 +89,20 @@ extern AsyncWebSocket ws;
 
 // RTC crash hint for filesystem operations (survives INT_WDT/panic reset)
 const char* getFSCrashHint();
+
+
+
+// Shared operation gate: async configuration must not race operation startup.
+bool isDeviceBusy();
+bool tryBeginConfigMutation();
+void endConfigMutation();
+class ConfigMutationGuard {
+ public:
+  explicit ConfigMutationGuard(bool acquire = true) : held(acquire && tryBeginConfigMutation()) {}
+  ~ConfigMutationGuard() { if (held) endConfigMutation(); }
+  explicit operator bool() const { return held; }
+ private:
+  bool held;
+};
 
 #endif // WEB_SERVER_H

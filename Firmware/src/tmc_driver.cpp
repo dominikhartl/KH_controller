@@ -77,3 +77,10 @@ uint32_t getTitrateIOIN() {
   return titrateDriver ? titrateDriver->IOIN() : 0;
 }
 
+
+bool readMotorDriverStatus(bool sample, uint32_t& status) {
+  TMC2209Stepper* driver = sample ? sampleDriver : titrateDriver;
+  if (!driver) return false;
+  status = driver->DRV_STATUS();
+  return !driver->CRCerror;
+}

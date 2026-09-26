@@ -15,11 +15,13 @@ import os
 import gzip
 import shutil
 import subprocess
+import atexit
+import tempfile
 from SCons.Script import COMMAND_LINE_TARGETS
 
 Import("env")
 
-HISTORY_FILES = ["kh", "ph", "gran", "precision"]
+HISTORY_FILES = ["kh.csv", "ph.csv", "gran.csv", "precision.csv", "last_titration.prog", "attempts.csv"]
 DATA_DIR = os.path.join(env.subst("$PROJECT_DIR"), "data", "history")
 WWW_DIR = os.path.join(env.subst("$PROJECT_DIR"), "data", "www")
 DEVICE_HOST = env.subst("$UPLOAD_PORT") or "khpro.local"
@@ -82,42 +84,33 @@ def cleanup_after_upload(source, target, env):
     restore_originals()
 
 
-# Gzip web assets at script load time (before LittleFS image is built)
+# Fail closed before modifying assets or constructing a filesystem image.
 if "uploadfs" in COMMAND_LINE_TARGETS:
-    print("Compressing web assets...")
-    gzip_web_assets()
-
     import urllib.request
-    import urllib.error
-    import socket
-
-    print("Backing up history from device before filesystem build...")
-    os.makedirs(DATA_DIR, exist_ok=True)
-    for name in HISTORY_FILES:
-        url = f"http://{DEVICE_HOST}/api/history/{name}"
-        dest = os.path.join(DATA_DIR, f"{name}.csv")
-        try:
-            req = urllib.request.urlopen(url, timeout=5)
-            if req.status == 200:
-                data = req.read()
-                if len(data) > 0:
-                    with open(dest, "wb") as f:
-                        f.write(data)
-                    print(f"  Backed up {name}.csv ({len(data)} bytes)")
-                else:
-                    print(f"  {name}.csv is empty, skipping")
-            else:
-                print(f"  {name}.csv not found (HTTP {req.status})")
-        except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError) as e:
-            # Bare `except` was hiding programming errors. Be explicit about
-            # network failures so they're easy to diagnose, but let unexpected
-            # exception types surface.
-            print(f"  Could not backup {name}.csv: {type(e).__name__}: {e}")
-
-    # Delete cached LittleFS image to force rebuild with history files
+    print("Backing up ALL retained files before filesystem build...")
+    backup_dir = os.path.join(env.subst("$BUILD_DIR"), "history_backup")
+    os.makedirs(backup_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="kh-backup-") as staging:
+        for name in HISTORY_FILES:
+            url = f"http://{DEVICE_HOST}/history/{name}"
+            try:
+                with urllib.request.urlopen(url, timeout=15) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"HTTP {response.status}")
+                    data = response.read()
+                with open(os.path.join(staging, name), "wb") as output:
+                    output.write(data)
+            except Exception as error:
+                raise RuntimeError(f"Filesystem upload cancelled: could not preserve {name}: {error}") from error
+        os.makedirs(DATA_DIR, exist_ok=True)
+        for name in HISTORY_FILES:
+            shutil.copy2(os.path.join(staging, name), os.path.join(backup_dir, name))
+            shutil.copy2(os.path.join(staging, name), os.path.join(DATA_DIR, name))
+            print(f"  Preserved {name}")
+    atexit.register(restore_originals)
+    gzip_web_assets()
     img = os.path.join(env.subst("$BUILD_DIR"), "littlefs.bin")
     if os.path.exists(img):
         os.remove(img)
-        print("  Removed cached littlefs.bin to force rebuild with history")
 
 env.AddPostAction("uploadfs", cleanup_after_upload)

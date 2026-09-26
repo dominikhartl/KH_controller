@@ -20,6 +20,9 @@ public:
   void setVoltage10PH(float v);
 
   // KH calculation parameters
+  int getPendingTitrationCalUnits();
+  void setPendingTitrationCalUnits(int units);
+  bool savePendingTitrationCalibration(float volume);
   float getTitrationVolume();   // mL per calUnits (default 9.8)
   float getCorrectionFactor();  // unitless (default 1.0)
   float getHClMolarity();       // mol/L (default 0.02)
@@ -92,7 +95,8 @@ public:
   void setCrossValEMA(float v);
 
   // Gran slope-ratio baseline: captured on the first healthy run after each
-  // titration pump calibration; drift from it indicates tube wear (default NAN)
+  // titration pump calibration; drift is a relative diagnostic, not a unique
+  // indication of tube wear or pump faults (default NAN)
   float getSlopeRatioBase();
   void setSlopeRatioBase(float v);
   uint32_t getSlopeRatioBaseTs();

@@ -21,7 +21,12 @@
 #include <math.h>
 #include <esp_task_wdt.h>
 #include <atomic>
+#include <memory>
+#include <cstdlib>
+#include "storage_policy.h"
 
+static int diagFloat(char* buf, size_t len, float val, int dec);
+extern float getCurrentMeasurementTemperatureC();
 extern char deviceName[];
 extern char MQmespH[];
 extern void requestAbort();
@@ -66,17 +71,8 @@ static void chunkedWrite(File& fw, const String& data) {
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws");
 
-// Safe WebSocket broadcast: skips clients with full queues to prevent
-// TASK_WDT (blocking on unresponsive client) and PANIC (accessing freed memory).
-// Core 0 may disconnect clients concurrently; canSend()/status() pre-checks
-// shrink the TOCTOU window vs. bare textAll() which has no per-client guards.
-void safeTextAll(const char* msg, size_t len) {
-  for (auto& c : ws.getClients()) {
-    if (c.status() == WS_CONNECTED && c.canSend()) {
-      c.text(msg, len);
-    }
-  }
-}
+// The library holds its client-list mutex throughout textAll().
+void safeTextAll(const char* msg, size_t len) { ws.textAll(msg, len); }
 void safeTextAll(const char* msg) { safeTextAll(msg, strlen(msg)); }
 
 // Thread-safety: WS_EVT_CONNECT fires on Core 0 (AsyncTCP task).
@@ -378,16 +374,17 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
   char line[256];
 
   if (strcmp(sensor, "precision") == 0) {
-    while (f.available() && dataArr.size() < 100) {
+    while (f.available()) {
       if (readCSVLine(f, line, sizeof(line)) == 0) continue;
       uint32_t ts; int n, elapsedSec;
       float mean, sd, vmin, vmax;
       if (sscanf(line, "%u,%d,%f,%f,%f,%f,%d", &ts, &n, &mean, &sd, &vmin, &vmax, &elapsedSec) != 7) continue;
+      if (dataArr.size() >= 150) dataArr.remove(0);
       JsonArray pt = dataArr.add<JsonArray>();
       pt.add(ts); pt.add(n); pt.add(mean); pt.add(sd); pt.add(vmin); pt.add(vmax); pt.add(elapsedSec);
     }
   } else if (strcmp(sensor, "gran") == 0) {
-    while (f.available() && dataArr.size() < 150) {
+    while (f.available()) {
       if (readCSVLine(f, line, sizeof(line)) == 0) continue;
       uint32_t ts;
       float r2, eq, eph, conf = 0, khG = 0, khE = 0, noiseMv = 0, ci = 0;
@@ -399,6 +396,7 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
       if (parsed < 4) continue;
       if (ts < cutoff) continue;
       // JSON field order matches existing browser expectations; index 11 = slope ratio
+      if (dataArr.size() >= 150) dataArr.remove(0);
       JsonArray pt = dataArr.add<JsonArray>();
       pt.add(ts); pt.add(r2); pt.add(eq); pt.add(eph);
       pt.add(mth); pt.add(khG); pt.add(khE);
@@ -407,11 +405,12 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
     }
   } else {
     // KH/pH CSV: timestamp,value
-    while (f.available() && dataArr.size() < 150) {
+    while (f.available()) {
       if (readCSVLine(f, line, sizeof(line)) == 0) continue;
       uint32_t ts; float val;
       if (sscanf(line, "%u,%f", &ts, &val) != 2) continue;
       if (ts < cutoff) continue;
+      if (dataArr.size() >= 150) dataArr.remove(0);
       JsonArray pt = dataArr.add<JsonArray>();
       pt.add(ts); pt.add(val);
     }
@@ -457,6 +456,12 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
 
     const char* type = doc["type"];
     if (!type) return;
+    const bool mutation = strcmp(type, "config") == 0 || strcmp(type, "schedule") == 0;
+    ConfigMutationGuard mutationGuard(mutation);
+    if (mutation && !mutationGuard) {
+      client->text("{\"type\":\"error\",\"message\":\"Device busy: configuration rejected\"}");
+      return;
+    }
 
     if (strcmp(type, "cmd") == 0) {
       const char* cmd = doc["cmd"];
@@ -538,14 +543,22 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       }
 
       float value = doc["value"];
-      if (isnan(value)) { sendConfigResult(key, false); return; }
+      if (!isfinite(value)) { sendConfigResult(key, false); return; }
       bool saved = true;
 
-      if (strcmp(key, "titration_vol") == 0 && value > 0) configStore.setTitrationVolume(value);
+      if (strcmp(key, "titration_vol") == 0 && value >= 1 && value <= 100) {
+        if (configStore.getPendingTitrationCalUnits() > 0) {
+          saved = configStore.savePendingTitrationCalibration(value);
+          if (saved) {
+            configStore.setTitrationCalTimestamp((uint32_t)time(nullptr));
+            configStore.setSlopeRatioBase(NAN);
+          }
+        } else configStore.setTitrationVolume(value);
+      }
       else if (strcmp(key, "correction_factor") == 0 && value >= 0.5f && value <= 2.0f) configStore.setCorrectionFactor(value);
       else if (strcmp(key, "hcl_molarity") == 0 && value > 0 && value <= 1) configStore.setHClMolarity(value);
       else if (strcmp(key, "hcl_volume") == 0 && value >= 0) { configStore.setHClVolume(value); cachedHClVol = value; }
-      else if (strcmp(key, "cal_drops") == 0 && (int)value > 0) configStore.setCalUnits((int)value);
+      else if (strcmp(key, "cal_drops") == 0) saved = false; // unit count belongs to the staged replay
       else if (strcmp(key, "fast_ph") == 0 && value >= 4.0f && value <= 7.0f) configStore.setFastTitrationPH(value);
       else if (strcmp(key, "endpoint_method") == 0) configStore.setEndpointMethod((uint8_t)value);
       else if (strcmp(key, "min_start_ph") == 0 && value >= 6.0f && value <= 9.0f) configStore.setMinStartPH(value);
@@ -700,7 +713,7 @@ void calibratePH(int bufferPH) {
       publishError(tw);
     }
   }
-  configStore.setCalTempC(calTemp);
+  if (!isfinite(calTemp)) { publishError("Calibration rejected: invalid temperature"); return; }
 
   char calMsg[64];
   snprintf(calMsg, sizeof(calMsg), "Calibrating pH %d at %.1f°C...", bufferPH, calTemp);
@@ -727,6 +740,7 @@ void calibratePH(int bufferPH) {
     stopStirrer();
 
     if (ok) {
+      configStore.setCalTempC(calTemp);
       ezoQueryCalStatus();
       uint32_t now = (uint32_t)time(nullptr);
       if (now > MIN_VALID_EPOCH) configStore.setCalTimestamp(now);
@@ -754,7 +768,21 @@ void calibratePH(int bufferPH) {
   startStirrer();
   delay(STIRRER_WARMUP_MS);
   float v = measureVoltage(isExternalADCActive() ? 20 : 100);
+  float minV = v, maxV = v;
+  bool valid = isfinite(v);
+  for (int i = 0; i < 4; ++i) {
+    float next = measureVoltage(isExternalADCActive() ? 20 : 100);
+    valid = valid && isfinite(next);
+    minV = fminf(minV, next); maxV = fmaxf(maxV, next);
+    v += next;
+  }
+  v /= 5;
   stopStirrer();
+  if (!valid || !validCalibrationVoltage(v, maxV - minV, calTemp)) {
+    publishError("Calibration rejected: invalid or unstable voltage; previous calibration preserved");
+    return;
+  }
+  configStore.setCalTempC(calTemp);
   float actualPH;
   bool ext = isExternalADCActive();
   switch (bufferPH) {
@@ -798,6 +826,13 @@ void calibratePH(int bufferPH) {
 extern void queueCommand(char cmd);
 
 void executeCommand(const char* cmd) {
+  if (!cmd) return;
+  if (strcmp(cmd, "abort") != 0 && isDeviceBusy()) {
+    publishError("Device busy: command rejected"); return;
+  }
+  if (strcmp(cmd, "measure_raw") == 0 || strcmp(cmd, "R") == 0) {
+    queueCommand('R'); return;
+  }
   if (strcmp(cmd, "k") == 0 || strcmp(cmd, "t") == 0) {
     // Defer long-running ops to loopTask — running them on the AsyncTCP
     // task blocks WebSocket/WiFi processing and causes watchdog resets
@@ -868,11 +903,13 @@ void executeCommand(const char* cmd) {
     queueCommand('W');
     return;
   } else if (strcmp(cmd, "resetwifi") == 0) {
+    ConfigMutationGuard guard; if (!guard) return;
     configStore.clearWifiCredentials();
     publishMessage("WiFi credentials cleared. Restarting into AP mode...");
     delay(500);
     ESP.restart();
   } else if (strcmp(cmd, "o") == 0) {
+    ConfigMutationGuard guard; if (!guard) return;
     publishMessage("Restarting...");
     delay(100);
     ESP.restart();
@@ -895,6 +932,9 @@ void broadcastState() {
 
   JsonDocument doc;
   doc["type"] = "state";
+  doc["busy"] = isDeviceBusy();
+  doc["runId"] = lastKHResult.runId;
+  doc["rawRun"] = lastKHResult.rawRun;
   doc["deviceName"] = deviceName;
   doc["fwVersion"] = FW_VERSION;
   doc["ph"] = pH;
@@ -911,7 +951,8 @@ void broadcastState() {
   doc["wifiOk"] = wifiManager.isConnected();
   doc["ntpOk"] = scheduler.isTimeSynced();
   doc["nextMeas"] = scheduler.getNextMeasurementTime();
-  doc["water_temp"] = getWaterTemperatureC();
+  doc["water_temp"] = isDeviceBusy() ? getCachedWaterTemperatureC() : getWaterTemperatureC();
+  doc["measurement_temp_c"] = getCurrentMeasurementTemperatureC();
   doc["temp_sensor"] = hasTemperatureSensor();
   doc["tmc"] = isTMCDetected();
   doc["stirrer"] = isStirrerRunning();
@@ -966,14 +1007,17 @@ void broadcastState() {
     if (avgNoise > 0) probe["noise"] = serialized(String(avgNoise, 1));
   }
   probe["health"] = getProbeHealth();
-  // Tube state: last run's Gran slope ratio vs post-calibration baseline.
-  // Drift = real-titration delivery diverging from calibration = tube wear.
-  if (hasLastKHResult && !isnan(lastKHResult.granSlopeRatio)) {
-    probe["tubeRatio"] = serialized(String(lastKHResult.granSlopeRatio, 3));
+  // Gran slope is a relative observation affected by pH scale, acid chemistry,
+  // dosing and fit window. Reference drift does not identify a pump/tube fault.
+  probe["granSlopeRatio"] = nullptr;
+  probe["granSlopeReference"] = nullptr;
+  probe["granSlopeDriftPct"] = nullptr;
+  if (hasLastKHResult && isfinite(lastKHResult.granSlopeRatio) && lastKHResult.granSlopeRatio > 0) {
+    probe["granSlopeRatio"] = serialized(String(lastKHResult.granSlopeRatio, 3));
     float base = configStore.getSlopeRatioBase();
-    if (!isnan(base) && base > 0) {
-      probe["tubeBase"] = serialized(String(base, 3));
-      probe["tubeDriftPct"] = serialized(String((lastKHResult.granSlopeRatio / base - 1.0f) * 100.0f, 1));
+    if (isfinite(base) && base > 0) {
+      probe["granSlopeReference"] = serialized(String(base, 3));
+      probe["granSlopeDriftPct"] = serialized(String((lastKHResult.granSlopeRatio / base - 1.0f) * 100.0f, 1));
     }
   }
   uint32_t calTs = configStore.getCalTimestamp();
@@ -1004,6 +1048,7 @@ void broadcastState() {
   cfg["hcl_molarity"] = configStore.getHClMolarity();
   cfg["hcl_volume"] = configStore.getHClVolume();
   cfg["cal_drops"] = configStore.getCalUnits();
+  cfg["pending_titration_units"] = configStore.getPendingTitrationCalUnits();
   cfg["fast_ph"] = configStore.getFastTitrationPH();
   cfg["endpoint_method"] = configStore.getEndpointMethod();
   cfg["min_start_ph"] = configStore.getMinStartPH();
@@ -1086,22 +1131,28 @@ void broadcastState() {
 }
 
 // Lightweight state broadcast for use during motor/measurement yield callbacks.
+// Uses cached temperature: no OneWire conversion may delay motor or sampling yields.
 // Sends only RAM-resident values — zero NVS reads, no JsonDocument, no heap alloc.
 // KH/lastStartPh/hclVol are cached in RAM at boot and after each measurement.
 void broadcastStateLight() {
   if (ws.count() == 0) return;
 
-  static char buf[420];
+  static char buf[512];
+  char phText[16], startText[16], tempText[16];
+  diagFloat(phText, sizeof(phText), pH, 3);
+  diagFloat(startText, sizeof(startText), startPH, 2);
+  diagFloat(tempText, sizeof(tempText), getCachedWaterTemperatureC(), 1);
   int n = snprintf(buf, sizeof(buf),
-    "{\"type\":\"state\",\"ph\":%.3f,\"startPh\":%.2f,\"units\":%d,"
+    "{\"type\":\"state\",\"ph\":%s,\"startPh\":%s,\"units\":%d,"
     "\"uptime\":%lu,\"freeHeap\":%lu,\"heapMin\":%lu,"
-    "\"measuring\":%s,\"measPhase\":%d,\"rssi\":%d,"
+    "\"busy\":%s,\"measuring\":%s,\"measPhase\":%d,\"rssi\":%d,"
     "\"wifiOk\":%s,\"mqttOk\":%s,\"ntpOk\":%s,"
-    "\"stirrer\":%s,\"water_temp\":%.1f,\"temp_sensor\":%s,"
+    "\"stirrer\":%s,\"water_temp\":%s,\"temp_sensor\":%s,"
     "\"kh\":%.2f,\"lastStartPh\":%.2f,\"hclVol\":%.1f",
-    pH, startPH, units.load(),
+    phText, startText, units.load(),
     millis() / 1000,
     (unsigned long)ESP.getFreeHeap(), (unsigned long)heapMin,
+    isDeviceBusy() ? "true" : "false",
     isMeasuringKH.load() ? "true" : "false",
     currentMeasPhase.load(),
     wifiManager.getRSSI(),
@@ -1109,7 +1160,7 @@ void broadcastStateLight() {
     mqttManager.isConnected() ? "true" : "false",
     scheduler.isTimeSynced() ? "true" : "false",
     isStirrerRunning() ? "true" : "false",
-    getWaterTemperatureC(),
+    tempText,
     hasTemperatureSensor() ? "true" : "false",
     cachedKH, cachedLastStartPH, cachedHClVol);
   if (lastCrashInfo[0]) {
@@ -1262,7 +1313,33 @@ void broadcastGranData(float r2, float eqML, bool usedGran,
   if (written > 0) safeTextAll(buf, written);
 }
 
+// LittleFS rename replaces the destination atomically. Never unlink the original first.
+static void pruneHistoryFile(const char* filename, uint32_t cutoff) {
+  File source = LittleFS.open(filename, "r");
+  if (!source) return;
+  String temporary = String(filename) + ".tmp";
+  File target = LittleFS.open(temporary, "w");
+  if (!target) { source.close(); return; }
+  bool ok = true;
+  while (source.available()) {
+    String line = source.readStringUntil('\n');
+    yield();
+    int comma = line.indexOf(',');
+    if (comma < 0 || (uint32_t)line.substring(0, comma).toInt() < cutoff) continue;
+    line += "\n";
+    if (target.print(line) != line.length()) { ok = false; break; }
+  }
+  target.flush(); target.close(); source.close();
+  if (!ok || !LittleFS.rename(temporary, filename)) {
+    LittleFS.remove(temporary);
+    publishError("History pruning failed; original retained");
+  }
+}
+
 void appendHistory(const char* sensor, float value, uint32_t ts) {
+  uint32_t retentionCutoff;
+  if (!historyCutoff(ts, 10, retentionCutoff)) return; // before ANY filesystem mutation
+
   if (!sensor || strlen(sensor) > 10) return;
   char filename[32];
   snprintf(filename, sizeof(filename), "/history/%s.csv", sensor);
@@ -1275,47 +1352,7 @@ void appendHistory(const char* sensor, float value, uint32_t ts) {
     }
   }
 
-  // Remove entries older than 10 days (atomic: write to temp file, then rename)
-  if (LittleFS.exists(filename)) {
-    setFSCrashHint("pruneHistory");
-    uint32_t cutoff = ts - (10UL * 86400UL);
-    File f = LittleFS.open(filename, "r");
-    if (f) {
-      char tmpFile[36];
-      snprintf(tmpFile, sizeof(tmpFile), "%s.tmp", filename);
-      File fw = LittleFS.open(tmpFile, "w");
-      if (fw) {
-        bool writeOk = true;
-        // Stream every line within the cutoff to the temp file. No line cap: the
-        // file is chronological (oldest first), so a cap would silently drop the
-        // NEWEST entries once the file exceeds it (e.g. sub-daily intervals).
-        while (f.available()) {
-          String line = f.readStringUntil('\n');
-          yield();
-          if (line.length() == 0) continue;
-          int comma = line.indexOf(',');
-          if (comma < 0) continue;
-          uint32_t lineTs = line.substring(0, comma).toInt();
-          if (lineTs >= cutoff) {
-            if (fw.print(line + "\n") == 0) { writeOk = false; break; }
-          }
-        }
-        fw.close();
-        f.close();
-        if (writeOk) {
-          LittleFS.remove(filename);
-          LittleFS.rename(tmpFile, filename);
-        } else {
-          LittleFS.remove(tmpFile);  // Discard partial file, keep original intact
-          Serial.printf("Warning: write failed during %s pruning, keeping original\n", filename);
-        }
-      } else {
-        f.close();
-        Serial.printf("Warning: failed to open %s for pruning\n", tmpFile);
-      }
-    }
-    clearFSCrashHint();
-  }
+  pruneHistoryFile(filename, retentionCutoff);
 
   if (ts < MIN_VALID_EPOCH) {
     // NTP not yet synced — warn user that data won't be saved
@@ -1340,6 +1377,9 @@ void appendHistory(const char* sensor, float value, uint32_t ts) {
 }
 
 void appendGranHistory(float r2, float eqML, float endpointPH, bool usedGran, float confidence, float khGran, float khEndpoint, float probeNoiseMv, int phReversals, float dropUL, float titrationRPM, float khCI, uint32_t ts, float startPH, float acidEff, float winLow, float winHigh, float slopeRatio) {
+  uint32_t retentionCutoff;
+  if (!historyCutoff(ts, 10, retentionCutoff)) return; // before ANY filesystem mutation
+
   const char* filename = "/history/gran.csv";
 
   if (!LittleFS.exists("/history")) {
@@ -1349,46 +1389,7 @@ void appendGranHistory(float r2, float eqML, float endpointPH, bool usedGran, fl
     }
   }
 
-  // Remove entries older than 10 days
-  if (LittleFS.exists(filename)) {
-    setFSCrashHint("pruneGranHistory");
-    uint32_t cutoff = ts - (10UL * 86400UL);
-    File f = LittleFS.open(filename, "r");
-    if (f) {
-      char tmpFile[36];
-      snprintf(tmpFile, sizeof(tmpFile), "%s.tmp", filename);
-      File fw = LittleFS.open(tmpFile, "w");
-      if (fw) {
-        bool writeOk = true;
-        // Stream to a temp file (bounded heap, atomic rename). No line cap: the
-        // file is chronological, so a cap would silently drop the NEWEST entries.
-        while (f.available()) {
-          String line = f.readStringUntil('\n');
-          yield();
-          if (line.length() == 0) continue;
-          int comma = line.indexOf(',');
-          if (comma < 0) continue;
-          uint32_t lineTs = line.substring(0, comma).toInt();
-          if (lineTs >= cutoff) {
-            if (fw.print(line + "\n") == 0) { writeOk = false; break; }
-          }
-        }
-        fw.close();
-        f.close();
-        if (writeOk) {
-          LittleFS.remove(filename);
-          LittleFS.rename(tmpFile, filename);
-        } else {
-          LittleFS.remove(tmpFile);  // discard partial file, keep original intact
-          Serial.println("Warning: write failed during gran.csv pruning, keeping original");
-        }
-      } else {
-        f.close();
-        Serial.println("Warning: failed to open gran.csv temp file for pruning");
-      }
-    }
-    clearFSCrashHint();
-  }
+  pruneHistoryFile(filename, retentionCutoff);
 
   if (ts < MIN_VALID_EPOCH) return;  // NTP not synced
 
@@ -1397,8 +1398,8 @@ void appendGranHistory(float r2, float eqML, float endpointPH, bool usedGran, fl
   if (f) {
     // Columns 16/17 (winLow/winHigh): the pH window the adaptive Gran selection
     // chose — needed to monitor window-selection jitter across runs.
-    // Column 18 (slopeRatio): Gran slope ÷ HCl molarity (healthy ≈0.56) —
-    // acid-delivery health per run (stall/air detection).
+    // Column 18: Gran slope / HCl molarity, a relative diagnostic;
+    // it does not independently identify acid-delivery or hardware faults.
     f.printf("%u,%.5f,%.3f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%.1f,%.1f,%.3f,%.2f,%.1f,%.2f,%.2f,%.3f\n", ts, r2, eqML, endpointPH, usedGran ? 1 : 0, confidence,
              isnan(khGran) ? 0.0f : khGran, isnan(khEndpoint) ? 0.0f : khEndpoint,
              isnan(probeNoiseMv) ? 0.0f : probeNoiseMv, phReversals, dropUL, titrationRPM,
@@ -1460,35 +1461,16 @@ int loadTitrationProgram(TitrationStep* out, int maxSteps) {
 }
 
 void appendPrecisionHistory(uint32_t ts, int n, float mean, float sd, float vmin, float vmax, unsigned long elapsedSec, float sdDetrended, float trendPerHour) {
+  uint32_t retentionCutoff;
+  if (!historyCutoff(ts, 90, retentionCutoff)) return; // before ANY filesystem mutation
+
   const char* filename = "/history/precision.csv";
 
   if (!LittleFS.exists("/history")) {
     if (!LittleFS.mkdir("/history")) return;
   }
 
-  // Keep last 90 days (precision tests are infrequent)
-  if (LittleFS.exists(filename)) {
-    setFSCrashHint("prunePrecision");
-    uint32_t cutoff = ts - (90UL * 86400UL);
-    File f = LittleFS.open(filename, "r");
-    if (f) {
-      String kept;
-      kept.reserve(f.size());
-      while (f.available()) {
-        String line = f.readStringUntil('\n');
-        yield();
-        if (line.length() == 0) continue;
-        int comma = line.indexOf(',');
-        if (comma < 0) continue;
-        uint32_t lineTs = line.substring(0, comma).toInt();
-        if (lineTs >= cutoff) kept += line + "\n";
-      }
-      f.close();
-      File fw = LittleFS.open(filename, "w");
-      if (fw) { chunkedWrite(fw, kept); fw.close(); }
-    }
-    clearFSCrashHint();
-  }
+  pruneHistoryFile(filename, retentionCutoff);
 
   if (ts < MIN_VALID_EPOCH) return;
 
@@ -1807,15 +1789,15 @@ void computePredictionCurve() {
 
 // NAN-safe float formatter for JSON diagnostics output
 static int diagFloat(char* buf, size_t len, float val, int dec) {
-  if (isnan(val)) return snprintf(buf, len, "null");
+  if (!isfinite(val)) return snprintf(buf, len, "null");
   return snprintf(buf, len, "%.*f", dec, (double)val);
 }
 
 void setupWebServer() {
-  LittleFS.begin(true); // Format if mount fails
+  if (!LittleFS.begin(false)) Serial.println("LittleFS mount failed; automatic formatting disabled to preserve history");
 
   // Serve static files from LittleFS
-  server.serveStatic("/", LittleFS, "/www/").setDefaultFile("index.html").setCacheControl("max-age=86400");
+  server.serveStatic("/", LittleFS, "/www/").setDefaultFile("index.html").setCacheControl("no-cache");
 
   // Serve history files for backup before filesystem upload
   server.serveStatic("/history/", LittleFS, "/history/");
@@ -1970,22 +1952,47 @@ void setupWebServer() {
     );
   }
 
+  // Passive acquisition observations only: this endpoint never starts hardware.
+  server.on("/api/adc", HTTP_GET, [](AsyncWebServerRequest* request) {
+    const ADCDiagnostics adc = getADCDiagnostics();
+    JsonDocument doc;
+    doc["attempts"] = adc.attempts; doc["completed"] = adc.completed;
+    doc["failures"] = adc.failures; doc["low_nibble_nonzero"] = adc.lowNibbleNonzero;
+    doc["config_mismatches"] = adc.configMismatches;
+    doc["last_duration_us"] = adc.lastDurationUs;
+    doc["min_duration_us"] = adc.minDurationUs; doc["max_duration_us"] = adc.maxDurationUs;
+    doc["mean_duration_us"] = adc.completed ? (double)adc.totalDurationUs / adc.completed : 0;
+    doc["requested_config"] = adc.requestedConfig; doc["readback_config"] = adc.readbackConfig;
+    doc["last_raw"] = adc.lastRaw; doc["raw_bit_or"] = adc.rawBitOr;
+    JsonArray recent = doc["recent"].to<JsonArray>();
+    for (uint8_t i = 0; i < adc.recentCount; ++i) {
+      uint8_t index = (adc.nextIndex + 32 - adc.recentCount + i) % 32;
+      JsonArray sample = recent.add<JsonArray>();
+      sample.add(adc.recentRaw[index]); sample.add(adc.recentDurationUs[index]);
+    }
+    AsyncResponseStream* response = request->beginResponseStream("application/json");
+    serializeJson(doc, *response); request->send(response);
+  });
+
   // Diagnostics JSON download — chunked to avoid large heap allocation
   server.on("/api/diagnostics", HTTP_GET, [](AsyncWebServerRequest* request) {
-    static int ds;       // section index
-    static uint16_t dp;  // point index for batched arrays
-    ds = 0;
-    dp = 0;
+    struct Cursor { int section = 0; uint16_t point = 0; KHResult result; bool available; };
+    auto cursor = std::make_shared<Cursor>();
+    cursor->result = lastKHResult; cursor->available = hasLastKHResult;
 
     AsyncWebServerResponse* response = request->beginChunkedResponse(
       "application/json",
-      [](uint8_t* buffer, size_t maxLen, size_t /* index */) -> size_t {
+      [cursor](uint8_t* buffer, size_t maxLen, size_t /* index */) -> size_t {
+        int& ds = cursor->section;
+        uint16_t& dp = cursor->point;
         char* b = (char*)buffer;
         int n = 0;
         if (maxLen < 64) return 0;
 
         switch (ds) {
           case 0: { // Header + config
+            char v4[16], v7[16], v10[16];
+            diagFloat(v4,16,voltage_4PH,2); diagFloat(v7,16,voltage_7PH,2); diagFloat(v10,16,voltage_10PH,2);
             n = snprintf(b, maxLen,
               "{\"device\":\"%s\",\"firmware\":\"%s\",\"fw_build\":\"%s\","
               "\"timestamp\":%u,\"uptime\":%lu,\"freeHeap\":%u,\"heapMin\":%u,"
@@ -1997,7 +2004,7 @@ void setupWebServer() {
               "\"min_start_ph\":%.1f,\"stab_timeout\":%d,\"mix_delay\":%d,"
               "\"drop_ul\":%.1f,\"gran_burst_rpm\":%.1f,\"gran_burst_accel\":%u,\"fast_phase_rpm\":%.1f,\"fill_brst_n\":%d,\"fill_pls_n\":%d,"
               "\"max_acid_ml\":%.1f,\"fast_step_ul\":%d,"
-              "\"cal_v4\":%.2f,\"cal_v7\":%.2f,\"cal_v10\":%.2f,"
+              "\"cal_v4\":%s,\"cal_v7\":%s,\"cal_v10\":%s,"
               "\"schedule_mode\":%d,\"interval_hours\":%d,\"anchor_time\":%d,"
               "\"gran_readings\":%d,\"kh_ema_alpha\":%.2f"
               "},",
@@ -2011,7 +2018,7 @@ void setupWebServer() {
               configStore.getMinStartPH(), configStore.getStabilizationTimeout(), configStore.getMixDelay(),
               configStore.getDropVolumeUL(), configStore.getGranBurstRPM(), configStore.getGranBurstAccel(), configStore.getFastPhaseRPM(), configStore.getFillBurstCount(), configStore.getFillPulseCount(),
               configStore.getMaxAcidML(), configStore.getFastStepUL(),
-              voltage_4PH, voltage_7PH, voltage_10PH,
+              v4, v7, v10,
               (int)configStore.getScheduleMode(),
               (int)configStore.getIntervalHours(),
               (int)configStore.getAnchorTime(),
@@ -2020,6 +2027,9 @@ void setupWebServer() {
             break;
           }
           case 1: { // Constants
+            char water[16], actualTemp[16];
+            diagFloat(water, sizeof(water), getCachedWaterTemperatureC(), 1);
+            diagFloat(actualTemp, sizeof(actualTemp), getCurrentMeasurementTemperatureC(), 1);
             n = snprintf(b, maxLen,
               "\"constants\":{"
               "\"gran_region_ph\":%.1f,\"gran_stop_ph\":%.1f,"
@@ -2027,26 +2037,26 @@ void setupWebServer() {
               "\"min_gran_points\":%d,\"gran_min_r2\":%.3f,"
               "\"steps_per_rev\":%d,\"motor_steps_per_unit\":%d,"
               "\"nernst_factor\":%.5f,"
-              "\"meas_temp_c\":%.1f,\"cal_temp_c\":%.1f,\"ph_amp_gain\":%.1f,"
-              "\"water_temp\":%.1f,\"temp_sensor\":%s,"
+              "\"meas_temp_c\":%s,\"cal_temp_c\":%.1f,\"ph_amp_gain\":%.1f,"
+              "\"water_temp\":%s,\"temp_sensor\":%s,"
               "\"tmc_detected\":%s},",
               GRAN_REGION_PH, GRAN_STOP_PH,
               ENDPOINT_PH, FIXED_ENDPOINT_STOP_PH,
               MIN_GRAN_POINTS, configStore.getGranMinR2(),
               STEPS_PER_REVOLUTION, MOTOR_STEPS_PER_UNIT,
               NERNST_FACTOR,
-              configStore.getMeasTempC(), configStore.getCalTempC(), PH_AMP_GAIN,
-              getWaterTemperatureC(),
+              actualTemp, configStore.getCalTempC(), PH_AMP_GAIN,
+              water,
               hasTemperatureSensor() ? "true" : "false",
               isTMCDetected() ? "true" : "false");
             ds = 2;
             break;
           }
           case 2: { // Measurement result
-            if (!hasLastKHResult) {
+            if (!cursor->available) {
               n = snprintf(b, maxLen, "\"measurement\":{\"available\":false},");
             } else {
-              const KHResult& r = lastKHResult;
+              const KHResult& r = cursor->result;
               char sv[16],sg[16],se[16],sp[16],sh[16],sr[16],ep[16],co[16],cv[16],sl[16];
               diagFloat(sv, 16, r.khValue, 2);
               diagFloat(sg, 16, r.khGran, 2);
@@ -2058,8 +2068,9 @@ void setupWebServer() {
               diagFloat(co, 16, r.confidence, 2);
               diagFloat(cv, 16, r.crossValDiff, 2);
               diagFloat(sl, 16, r.granSlopeRatio, 3);
+              char mt[16]; diagFloat(mt, sizeof(mt), r.measurementTemp, 1);
               n = snprintf(b, maxLen,
-                "\"measurement\":{\"available\":true,"
+                "\"measurement\":{\"available\":true,\"run_id\":%u,\"raw_run\":%s,\"suspect\":%s,\"hardware_fault\":%s,\"measurement_temp_c\":%s,"
                 "\"timestamp\":%u,"
                 "\"kh_value\":%s,\"kh_gran\":%s,\"kh_endpoint\":%s,"
                 "\"start_ph\":%s,\"hcl_used_ml\":%s,"
@@ -2069,6 +2080,7 @@ void setupWebServer() {
                 "\"elapsed_sec\":%lu,\"cross_val_diff\":%s,"
                 "\"gran_slope_ratio\":%s,"
                 "\"rssi_min\":%d,\"rssi_max\":%d},",
+                r.runId, r.rawRun ? "true" : "false", r.suspect ? "true" : "false", r.hardwareFault ? "true" : "false", mt,
                 lastMeasTimestamp,
                 sv, sg, se, sp, sh, sr, ep,
                 r.usedGran ? "true" : "false",
@@ -2080,24 +2092,13 @@ void setupWebServer() {
             break;
           }
           case 3: { // Noise metrics
-            if (hasLastKHResult) {
-              const KHResult& r = lastKHResult;
+            if (cursor->available) {
+              const KHResult& r = cursor->result;
               float reversalPct = (r.granStepCount > 1)
                 ? (r.phReversals * 100.0f / (r.granStepCount - 1)) : 0;
-              // Estimate pump noise: sqrt(step_noise^2 - (probe_noise_mv * acidSlope_ph_per_mv)^2)
-              float acidSl = getAcidSlope();
-              float phPerMv = (!isnan(acidSl) && fabsf(acidSl) > 1.0f)
-                ? 1.0f / fabsf(acidSl) : 0.00575f;
-              float probeNoisePh = r.probeNoiseMv * phPerMv;
-              float pumpNoise = 0;
-              if (r.stepNoisePh > probeNoisePh) {
-                pumpNoise = sqrtf(r.stepNoisePh * r.stepNoisePh
-                                  - probeNoisePh * probeNoisePh);
-              }
-              char pn[16], sn[16], pmp[16], mn[16];
+              char pn[16], sn[16], mn[16];
               diagFloat(pn, 16, r.probeNoiseMv, 2);
               diagFloat(sn, 16, r.stepNoisePh, 4);
-              diagFloat(pmp, 16, pumpNoise, 4);
               diagFloat(mn, 16, r.maxNoiseMv, 2);
               n = snprintf(b, maxLen,
                 "\"noise\":{\"probe_noise_mv\":%s,\"max_noise_mv\":%s,"
@@ -2105,9 +2106,9 @@ void setupWebServer() {
                 "\"step_noise_ph\":%s,"
                 "\"ph_reversals\":%d,\"gran_steps\":%d,"
                 "\"reversal_rate_pct\":%.1f,"
-                "\"estimated_pump_noise_ph\":%s},",
+                "\"step_noise_note\":\"Mean absolute dose-step pH change includes intended acid response; not isolated pump noise\"},",
                 pn, mn, r.highNoiseCount, sn, r.phReversals, r.granStepCount,
-                reversalPct, pmp);
+                reversalPct);
             } else {
               // Must emit ≥1 byte: returning 0 from a chunked-response callback
               // means "response complete" and truncates the JSON mid-document
@@ -2276,12 +2277,12 @@ void setupWebServer() {
       return;
     }
 
-    static int hwds;
-    hwds = 0;
+    auto cursor = std::make_shared<int>(0);
 
     AsyncWebServerResponse* response = request->beginChunkedResponse(
       "application/json",
-      [](uint8_t* buffer, size_t maxLen, size_t /* index */) -> size_t {
+      [cursor](uint8_t* buffer, size_t maxLen, size_t /* index */) -> size_t {
+        int& hwds = *cursor;
         if (maxLen < 64) return 0;
         if (hwds >= getHWDiagSectionCount()) return 0;  // done
 
@@ -2307,48 +2308,93 @@ void setupWebServer() {
   Serial.println("Web server started on port 80");
 }
 
-// OTA firmware/filesystem upload via HTTP POST
-void registerOTAUploadHandler() {
-  server.on("/api/update", HTTP_POST,
-    // Response handler (after upload completes)
-    [](AsyncWebServerRequest* request) {
-      bool success = !Update.hasError();
-      request->send(200, "application/json",
-        success ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Update failed\"}");
-      if (success) {
-        delay(1000);
-        ESP.restart();
-      }
-    },
-    // Upload handler (called per chunk)
-    [](AsyncWebServerRequest* request, String filename, size_t index, uint8_t* data, size_t len, bool final) {
-      if (index == 0) {
-        String typeParam = request->hasParam("type") ? request->getParam("type")->value() : "firmware";
-        if (typeParam != "firmware" && typeParam != "filesystem") {
-          Serial.printf("OTA rejected: unknown type '%s'\n", typeParam.c_str());
-          return;
-        }
-        int updateType = (typeParam == "filesystem") ? U_SPIFFS : U_FLASH;
-        size_t updateSize = (updateType == U_SPIFFS) ? 0xF0000 : ESP.getFreeSketchSpace();
-        Serial.printf("OTA upload start: %s (%u bytes max)\n", typeParam.c_str(), updateSize);
-        if (!Update.begin(updateSize, updateType)) {
-          Update.printError(Serial);
-        }
-      }
-      if (Update.isRunning()) {
-        if (Update.write(data, len) != len) {
-          Update.printError(Serial);
-        }
-      }
-      if (final) {
-        if (!Update.end(true)) {
-          Update.printError(Serial);
-        } else {
-          Serial.printf("OTA upload complete: %u bytes\n", index + len);
-        }
-      }
+// Each upload owns the shared operation gate until completion/disconnect.
+// Request storage is POD: ESPAsyncWebServer frees _tempObject in its destructor.
+struct UploadState {
+  bool lease;
+  bool success;
+  bool assets;
+  size_t received;
+  char path[40];
+};
+static bool uploadAuthenticated(AsyncWebServerRequest* request) {
+#ifdef KH_OTA_PASSWORD
+  return strlen(KH_OTA_PASSWORD) > 0 && request->authenticate("admin", KH_OTA_PASSWORD);
+#else
+  return false;
+#endif
+}
+static void finishUpload(AsyncWebServerRequest* request, bool success) {
+  auto* state = static_cast<UploadState*>(request->_tempObject);
+  if (!state || !state->lease) return;
+  if (request->_tempFile) request->_tempFile.close();
+  if (!success) {
+    if (state->assets) LittleFS.remove(String(state->path) + ".upload");
+    else if (Update.isRunning()) Update.abort();
+  }
+  state->success = success;
+  if (success && !state->assets) return; // Hold exclusion through firmware reboot.
+  state->lease = false;
+  endConfigMutation();
+}
+static void uploadResponse(AsyncWebServerRequest* request) {
+  if (!uploadAuthenticated(request)) { request->requestAuthentication(); return; }
+  auto* state = static_cast<UploadState*>(request->_tempObject);
+  bool success = state && state->success;
+  request->send(success ? 200 : 400, "application/json", success ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"Upload rejected or incomplete\"}");
+  if (success && !state->assets) { delay(1000); ESP.restart(); }
+}
+static void receiveUpload(AsyncWebServerRequest* request, size_t index, uint8_t* data, size_t len, bool final, bool assets) {
+  if (!uploadAuthenticated(request)) { finishUpload(request, false); return; } // Auth before allocation, gate or any write.
+  auto* state = static_cast<UploadState*>(request->_tempObject);
+  if (index == 0) {
+    if (state) { finishUpload(request, false); return; } // Reject multipart duplicates.
+    String name;
+    if (assets) {
+      name = request->hasParam("name") ? request->getParam("name")->value() : "";
+      if (name != "app.js" && name != "index.html" && name != "style.css") return;
+    } else {
+      String kind = request->hasParam("type") ? request->getParam("type")->value() : "firmware";
+      if (kind != "firmware") return; // Filesystem image uploads would destroy retained data.
     }
-  );
+    if (!tryBeginConfigMutation()) { request->send(409, "application/json", "{\"ok\":false,\"error\":\"Device busy\"}"); return; }
+    state = static_cast<UploadState*>(calloc(1, sizeof(UploadState)));
+    if (!state) { endConfigMutation(); return; }
+    state->lease = true; state->assets = assets;
+    request->_tempObject = state;
+    request->onDisconnect([request]() { finishUpload(request, false); });
+    if (assets) {
+      snprintf(state->path, sizeof(state->path), "/www/%s", name.c_str());
+      request->_tempFile = LittleFS.open(String(state->path) + ".upload", "w");
+      if (!request->_tempFile) { finishUpload(request, false); return; }
+    } else if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) { finishUpload(request, false); return; }
+  }
+  if (!state || !state->lease || index != state->received) { finishUpload(request, false); return; }
+  const size_t limit = assets ? 512UL * 1024 : ESP.getFreeSketchSpace();
+  if (len > limit || state->received > limit - len) { finishUpload(request, false); return; }
+  size_t written = assets ? request->_tempFile.write(data, len) : Update.write(data, len);
+  if (written != len) { finishUpload(request, false); return; }
+  state->received += len;
+  if (final) {
+    bool success = state->received > 0;
+    if (assets) {
+      request->_tempFile.flush(); request->_tempFile.close();
+      success = success && LittleFS.rename(String(state->path) + ".upload", state->path);
+      String compressed = String(state->path) + ".gz";
+      if (success && LittleFS.exists(compressed)) success = LittleFS.remove(compressed);
+    } else success = success && Update.end(true);
+    finishUpload(request, success);
+  }
+}
+void registerOTAUploadHandler() {
+  server.on("/api/update", HTTP_POST, uploadResponse,
+    [](AsyncWebServerRequest* request, String, size_t index, uint8_t* data, size_t len, bool final) {
+      receiveUpload(request, index, data, len, final, false);
+    });
+  server.on("/api/assets", HTTP_POST, uploadResponse,
+    [](AsyncWebServerRequest* request, String, size_t index, uint8_t* data, size_t len, bool final) {
+      receiveUpload(request, index, data, len, final, true);
+    });
 }
 
 // Minimal web server for AP mode (captive portal + setup)
@@ -2374,6 +2420,8 @@ void setupAPWebServer() {
   server.on("/api/setup", HTTP_POST, [](AsyncWebServerRequest* request) {},
     NULL,
     [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
+      ConfigMutationGuard guard;
+      if (!guard) { request->send(409); return; }
       // Accumulate body (small JSON, single chunk expected)
       if (index + len > 512) {
         request->send(400, "application/json", "{\"ok\":false,\"error\":\"Too large\"}");

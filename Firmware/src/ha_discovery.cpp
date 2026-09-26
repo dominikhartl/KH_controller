@@ -606,10 +606,18 @@ void publishDiagnostics() {
 }
 
 void handleConfigSet(const char* topic, const char* payload) {
+  ConfigMutationGuard mutationGuard;
+  if (!mutationGuard) return;
   float val = atof(payload);
+  if (!isfinite(val)) return;
 
   if (strcmp(topic, topicCfgTitVolSet) == 0) {
-    configStore.setTitrationVolume(val);
+    if (val < 1 || val > 100) return;
+    if (configStore.getPendingTitrationCalUnits() > 0) {
+      if (!configStore.savePendingTitrationCalibration(val)) return;
+      configStore.setTitrationCalTimestamp((uint32_t)time(nullptr));
+      configStore.setSlopeRatioBase(NAN);
+    } else configStore.setTitrationVolume(val);
     mqttManager.publish(topicCfgTitVol, String(val, 1).c_str(), true);
   } else if (strcmp(topic, topicCfgCorrFSet) == 0) {
     configStore.setCorrectionFactor(val);
@@ -621,8 +629,7 @@ void handleConfigSet(const char* topic, const char* payload) {
     configStore.setHClVolume(val);
     mqttManager.publish(topicCfgHclVol, String(val, 0).c_str(), true);
   } else if (strcmp(topic, topicCfgCalDropsSet) == 0) {
-    configStore.setCalUnits((int)(val * 100));
-    mqttManager.publish(topicCfgCalDrops, String((int)val).c_str(), true);
+    return; // Active replay units cannot be edited separately from volume.
   } else if (strcmp(topic, topicCfgFastPHSet) == 0) {
     configStore.setFastTitrationPH(val);
     mqttManager.publish(topicCfgFastPH, String(val, 1).c_str(), true);

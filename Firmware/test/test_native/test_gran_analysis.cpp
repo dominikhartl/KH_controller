@@ -363,8 +363,49 @@ void test_gran_regression_only_phase2_counted(void) {
   TEST_ASSERT_EQUAL_INT(8, count);
 }
 
+void test_student_t95_small_sample_critical_values() {
+  TEST_ASSERT_FLOAT_WITHIN(0.00001f, 12.706205f, studentT95Critical(1));
+  TEST_ASSERT_FLOAT_WITHIN(0.00001f, 4.302653f, studentT95Critical(2));
+  TEST_ASSERT_FLOAT_WITHIN(0.00001f, 2.776445f, studentT95Critical(4));
+  TEST_ASSERT_FLOAT_WITHIN(0.00001f, 2.042272f, studentT95Critical(30));
+  TEST_ASSERT_FLOAT_WITHIN(0.00001f, 2.039513f, studentT95Critical(31));
+  TEST_ASSERT_FLOAT_WITHIN(0.00001f, 1.983972f, studentT95Critical(100));
+  TEST_ASSERT_TRUE(isnan(studentT95Critical(0)));
+}
+
+void test_selected_gran_retained_count_not_input_count() {
+  // Eight in-window Gran points, plus two unrelated fast-phase points.
+  TitrationPoint p[10] = {};
+  for (int i = 0; i < 8; ++i) {
+    float x = 1500 + 100*i;
+    p[i] = {x, -log10f(0.00001f*(x-1000)/(80+x*0.0007f)), 0, 0, TITRATION_PHASE_GRAN, 0};
+  }
+  p[8] = {2250, 4.0f, 0, 0, TITRATION_PHASE_FAST, 0};
+  p[9] = {2300, 3.9f, 0, 0, TITRATION_PHASE_FAST, 0};
+  float r2=0; int retained=99;
+  float eq=tryGranWindow(p,10,80,0.0007f,3.5f,4.5f,&r2,nullptr,nullptr,nullptr,&retained);
+  TEST_ASSERT_FALSE(isnan(eq));
+  TEST_ASSERT_EQUAL_INT(8,retained);
+  eq=granAnalysis(p,10,80,10.5f,15000,&r2,nullptr,nullptr,nullptr,0,nullptr,nullptr,nullptr,nullptr,nullptr,&retained);
+  TEST_ASSERT_FALSE(isnan(eq));
+  TEST_ASSERT_EQUAL_INT(8,retained);
+  // One strong in-window outlier must be removed: report eight, not nine.
+  TitrationPoint dirty[9];
+  memcpy(dirty, p, 8 * sizeof(TitrationPoint));
+  dirty[8] = {2300, 4.25f, 0, 0, TITRATION_PHASE_GRAN, 0};
+  eq=tryGranWindow(dirty,9,80,0.0007f,3.5f,4.5f,&r2,nullptr,nullptr,nullptr,&retained);
+  TEST_ASSERT_FALSE(isnan(eq));
+  TEST_ASSERT_EQUAL_INT(8,retained);
+  TEST_ASSERT_FLOAT_WITHIN(0.5f,1000.0f,eq);
+  eq=granAnalysis(p,2,80,10.5f,15000,&r2,nullptr,nullptr,nullptr,0,nullptr,nullptr,nullptr,nullptr,nullptr,&retained);
+  TEST_ASSERT_TRUE(isnan(eq));
+  TEST_ASSERT_EQUAL_INT(0,retained);
+}
+
 // --- Test runner ---
 void run_gran_tests(void) {
+  RUN_TEST(test_student_t95_small_sample_critical_values);
+  RUN_TEST(test_selected_gran_retained_count_not_input_count);
   RUN_TEST(test_gran_real_data_returns_valid);
   RUN_TEST(test_gran_real_data_kh_value);
   RUN_TEST(test_gran_real_data_window_bounds);

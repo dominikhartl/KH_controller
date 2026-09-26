@@ -3,13 +3,26 @@
 #include <DallasTemperature.h>
 #include "pins.h"
 #include "config.h"
+#include "config_store.h"
+#include <math.h>
+#include <atomic>
 
 extern void publishMessage(const char* message);
 
 static OneWire* oneWire = nullptr;
 static DallasTemperature* sensors = nullptr;
 static bool sensorFound = false;
-static constexpr float SENSOR_ERROR_FALLBACK_C = 21.0f;
+
+
+// HTTP diagnostics may read this from AsyncTCP; never access OneWire there.
+static std::atomic<float> cachedWaterTemperatureC{NAN};
+static float cacheTemperature(float value) {
+  cachedWaterTemperatureC.store(value, std::memory_order_relaxed);
+  return value;
+}
+float getCachedWaterTemperatureC() {
+  return cachedWaterTemperatureC.load(std::memory_order_relaxed);
+}
 
 void initTemperature() {
   oneWire = new OneWire(TEMP_SENSOR_PIN);
@@ -46,14 +59,13 @@ void initTemperature() {
     Serial.printf("DS18B20 temperature sensor found: %.2f °C (12-bit)\n", t);
     publishMessage("Temperature sensor detected");
   } else {
-    Serial.printf("No temperature sensor found, using default %.1f °C\n",
-                  DEFAULT_MEASUREMENT_TEMP_C);
-    publishMessage("No temperature sensor, using default 21°C");
+    Serial.println("No temperature sensor found; configured manual temperature will be used");
+    publishMessage("No temperature sensor; using configured manual temperature");
   }
 }
 
 float getWaterTemperatureC() {
-  if (!sensors) return SENSOR_ERROR_FALLBACK_C;
+  if (!sensors) return cacheTemperature(NAN);
   if (!sensorFound) {
     static unsigned long lastReprobeMs = 0;
     unsigned long now = millis();
@@ -68,21 +80,19 @@ float getWaterTemperatureC() {
         publishMessage("Temperature sensor detected (recovered)");
       }
     }
-    if (!sensorFound) return SENSOR_ERROR_FALLBACK_C;
+    if (!sensorFound) return cacheTemperature(NAN);
   }
   sensors->requestTemperatures();
   float t = sensors->getTempCByIndex(0);
-  if (t <= DEVICE_DISCONNECTED_C + 1.0f || t == 85.0f) return SENSOR_ERROR_FALLBACK_C;
-  if (t < 18.0f || t > 27.0f) {
-    char buf[80];
-    snprintf(buf, sizeof(buf), "WARNING: Water temperature %.1f °C outside 18-27 °C range, clamping", t);
-    publishMessage(buf);
-    if (t < 18.0f) return 18.0f;
-    return 27.0f;
-  }
-  return t;
+  if (!isfinite(t) || t < -55.0f || t > 125.0f || t == 85.0f) return cacheTemperature(NAN);
+  return cacheTemperature(t);
 }
 
 bool hasTemperatureSensor() {
   return sensorFound;
+}
+
+float getMeasurementTemperatureC() {
+  float measured = getWaterTemperatureC();
+  return sensorFound ? measured : configStore.getMeasTempC();
 }
