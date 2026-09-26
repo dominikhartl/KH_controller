@@ -124,8 +124,8 @@ float ConfigStore::getMinStartPH() { return prefs.getFloat("min_sph", MIN_START_
 void ConfigStore::setMinStartPH(float v) { prefs.putFloat("min_sph", v); }
 int ConfigStore::getStabilizationTimeout()       { return clampi(prefs.getInt("stab_ms", STABILIZATION_TIMEOUT_MS), 500, 5000); }
 void ConfigStore::setStabilizationTimeout(int ms){ prefs.putInt("stab_ms", clampi(ms, 500, 5000)); }
-int ConfigStore::getMixDelay()                   { return clampi(prefs.getInt("gran_mix", TITRATION_MIX_DELAY_GRAN_MS), 500, 5000); }
-void ConfigStore::setMixDelay(int ms)            { prefs.putInt("gran_mix", clampi(ms, 500, 5000)); }
+int ConfigStore::getMixDelay()                   { return clampi(prefs.getInt("gran_mix", TITRATION_MIX_DELAY_GRAN_MS), 500, 10000); }
+void ConfigStore::setMixDelay(int ms)            { prefs.putInt("gran_mix", clampi(ms, 500, 10000)); }
 
 float ConfigStore::getGranMinR2()                { return clampf(prefs.getFloat("gran_r2", GRAN_MIN_R2), 0.990f, 1.000f); }
 void ConfigStore::setGranMinR2(float v)          { prefs.putFloat("gran_r2", clampf(v, 0.990f, 1.000f)); }

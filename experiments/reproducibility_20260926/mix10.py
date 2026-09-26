@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Bounded three-run 10-second mixing experiment. Never retry physical commands."""
+import argparse, json, time, urllib.request, urllib.error
+from pathlib import Path
+from resume_remaining import ReconnectingCollector
+from run_experiment import fixed_config, idle, schedule_of, utc, write_json, validate_run_state, validate_schedule
+
+class TimelyCollector(ReconnectingCollector):
+    last_completion = None
+    def send_once(self, message):
+        if message.get('cmd') == 'measure_raw' and self.last_completion is not None:
+            gap = time.time() - self.last_completion
+            if not 0 <= gap <= 90:
+                raise RuntimeError('Inter-run gap outside 0..90 seconds: %.1f; no next run' % gap)
+        return super().send_once(message)
+    def fetch(self, route, destination, allow_missing=False):
+        try:
+            with urllib.request.urlopen('http://' + self.host + route, timeout=3) as r:
+                data=r.read(); status=r.status
+        except urllib.error.HTTPError as e:
+            if not allow_missing or e.code != 404: raise
+            data=b''; status=404
+        destination.write_bytes(data)
+        self.event('http_saved',route=route,status=status,bytes=len(data),file=str(destination))
+        return data
+    def fresh(self):
+        self.connect()
+        return self.wait_state(lambda m:'config' in m and 'schedMode' in m,20)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--restore-schedule',type=Path); p.add_argument('--start',action='store_true'); p.add_argument('--output',type=Path,required=True)
+    a=p.parse_args()
+    if not a.start: p.error('--start required')
+    a.output.mkdir(parents=True,exist_ok=False)
+    c=TimelyCollector('khpro.local',a.output)
+    summary={'status':'preparing','completed_runs':0,'started_utc':utc()}
+    write_json(a.output/'summary.json',summary)
+    schedule=None; original=None; changed=False
+    try:
+        c.fresh()
+        if not idle(c.state): raise RuntimeError('Device busy; no changes or commands sent')
+        original=fixed_config(c.state)
+        baseline=json.loads((Path(__file__).parent/'baseline_01/fixed_config.json').read_text())
+        if original != baseline: raise RuntimeError('Settings differ from baseline; inspect before testing')
+        schedule=validate_schedule(json.loads(a.restore_schedule.read_text())) if a.restore_schedule else schedule_of(c.state)
+        write_json(a.output/'initial_state.json',c.state)
+        write_json(a.output/'original_schedule.json',schedule)
+        write_json(a.output/'original_config.json',original)
+        c.histories(a.output/'history_before')
+        initial=c.diagnostics(a.output)
+        c.fresh()
+        if not idle(c.state) or fixed_config(c.state)!=original: raise RuntimeError('State changed during preparation')
+        changed=True
+        write_json(a.output/'restoration_pending.json',{'schedule':schedule,'mix_delay':original['mix_delay']})
+        c.send_once({'type':'schedule','mode':2})
+        c.wait_state(lambda m:m.get('schedMode')==2 and idle(c.state),20)
+        c.send_once({'type':'config','key':'mix_delay','value':10000})
+        c.fresh()
+        expected=dict(original,mix_delay=10000)
+        c.expected_config=expected
+        write_json(a.output/'configured_state.json',c.state)
+        validate_run_state(c.state,expected,3)
+        write_json(a.output/'fixed_config.json',expected)
+        previous=initial['measurement']['run_id']
+        for number in range(1,4):
+            summary.update(status='running',active_run=number); write_json(a.output/'summary.json',summary)
+            c.connect()
+            previous=c.run_once(number,previous)
+            outcome=json.loads((a.output/('run_%02d'%number)/'outcome.json').read_text())
+            c.last_completion=outcome['measurement']['timestamp']
+            summary['completed_runs']=number; write_json(a.output/'summary.json',summary)
+        c.histories(a.output/'history_after')
+        summary['status']='complete'
+    except BaseException as e:
+        summary.update(status='stopped',error=type(e).__name__+': '+str(e))
+        c.event('experiment_stopped',error=summary['error'])
+    finally:
+        summary['settings_restored']=False
+        if changed:
+            try:
+                c.last_uptime=None; c.fresh()
+                if not idle(c.state): raise RuntimeError('Still busy; restoration deferred')
+                c.send_once({'type':'config','key':'mix_delay','value':original['mix_delay']})
+                c.fresh()
+                if fixed_config(c.state)!=original: raise RuntimeError('Configuration restoration mismatch')
+                if not c.restore(schedule): raise RuntimeError('Schedule restoration pending')
+                summary['settings_restored']=True
+                (a.output/'restoration_pending.json').unlink()
+            except BaseException as e:
+                summary['restore_error']=str(e)
+        summary['ended_utc']=utc(); write_json(a.output/'summary.json',summary); c.close()
+    print(json.dumps(summary),flush=True)
+    return 0 if summary['status']=='complete' and summary['settings_restored'] else 1
+if __name__=='__main__': raise SystemExit(main())
