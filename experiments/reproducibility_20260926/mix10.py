@@ -62,7 +62,7 @@ def main():
         write_json(a.output/'configured_state.json',c.state)
         validate_run_state(c.state,expected,3)
         write_json(a.output/'fixed_config.json',expected)
-        previous=initial['measurement']['run_id']
+        previous=initial.get('measurement',{}).get('run_id',0)
         for number in range(1,4):
             summary.update(status='running',active_run=number); write_json(a.output/'summary.json',summary)
             c.connect()
