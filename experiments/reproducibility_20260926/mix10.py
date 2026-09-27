@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded three-run mixing experiment (5 or 10 seconds). Never retry physical commands."""
+"""Bounded mixing experiment (5 or 10 seconds). Never retry physical commands."""
 import argparse, json, time, urllib.request, urllib.error
 from pathlib import Path
 from resume_remaining import ReconnectingCollector
@@ -7,11 +7,13 @@ from run_experiment import fixed_config, idle, schedule_of, utc, write_json, val
 
 class TimelyCollector(ReconnectingCollector):
     last_completion = None
+    max_gap_seconds = 7200
     def send_once(self, message):
-        if message.get('cmd') == 'measure_raw' and self.last_completion is not None:
+        if message.get('cmd') in ('measure_raw', 'k') and self.last_completion is not None:
             gap = time.time() - self.last_completion
-            if not 0 <= gap <= 90:
-                raise RuntimeError('Inter-run gap outside 0..90 seconds: %.1f; no next run' % gap)
+            self.event('inter_run_gap',seconds=gap,exceeds_tight_protocol=gap>90,max_seconds=self.max_gap_seconds)
+            if not 0 <= gap <= self.max_gap_seconds:
+                raise RuntimeError('Inter-run gap outside 0..%s seconds: %.1f; no next run' % (self.max_gap_seconds,gap))
         return super().send_once(message)
     def fetch(self, route, destination, allow_missing=False):
         try:
@@ -40,7 +42,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--restore-schedule',type=Path); p.add_argument('--start',action='store_true'); p.add_argument('--output',type=Path,required=True)
     p.add_argument('--mix-ms',type=int,choices=(5000,10000),default=10000)
-    p.add_argument('--drop-ul',type=int,choices=(20,33,50),default=33)
+    p.add_argument('--drop-ul',type=int,choices=(20,33,50,100),default=33)
+    p.add_argument('--runs',type=int,choices=(2,3,5),default=3)
+    p.add_argument('--max-gap-seconds',type=int,choices=(90,7200),default=7200)
+    p.add_argument('--publish',action='store_true',help='Use single normal measurements, publishing accepted results to history and MQTT')
     p.add_argument('--after',type=Path,help='Wait for this predecessor summary to complete and restore')
     a=p.parse_args()
     if not a.start: p.error('--start required')
@@ -52,7 +57,10 @@ def main():
             time.sleep(1)
     a.output.mkdir(parents=True,exist_ok=False)
     c=TimelyCollector('khpro.local',a.output)
-    summary={'status':'preparing','completed_runs':0,'started_utc':utc()}
+    c.total_runs=a.runs
+    c.max_gap_seconds=a.max_gap_seconds
+    c.raw_runs=not a.publish
+    summary={'status':'preparing','completed_runs':0,'started_utc':utc(),'requested_runs':a.runs,'published':a.publish,'max_gap_seconds':a.max_gap_seconds}
     write_json(a.output/'summary.json',summary)
     schedule=None; original=None; changed=False
     try:
@@ -81,10 +89,10 @@ def main():
         expected=dict(original,mix_delay=a.mix_ms,drop_ul=a.drop_ul)
         c.expected_config=expected
         write_json(a.output/'configured_state.json',c.state)
-        validate_run_state(c.state,expected,3)
+        validate_run_state(c.state,expected,a.runs)
         write_json(a.output/'fixed_config.json',expected)
         previous=initial.get('measurement',{}).get('run_id',0)
-        for number in range(1,4):
+        for number in range(1,a.runs+1):
             summary.update(status='running',active_run=number); write_json(a.output/'summary.json',summary)
             c.connect()
             previous=c.run_once(number,previous)

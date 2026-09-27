@@ -10,5 +10,5 @@ assert.equal(context.parseRawAttempts('')[0],undefined);
 rows=context.parseRawAttempts([row(1790429235,'nan'),row(1790431292,'8',1,1),row(1790434626,'nan',1,1,1)].join('\n'));
 assert.equal(rows[0].status,'Hardware fault');assert.equal(rows[1].status,'Flagged');assert.equal(rows[2].status,'Failed');assert.equal(rows[2].kh,null);
 assert.equal(context.parseRawAttempts(row('bad','8')).length,0);
-assert.equal(context.parseRawAttempts(Array.from({length:25},(_,i)=>row(1790429235+i,'8')).join('\n')).length,20);
+assert.equal(context.parseRawAttempts(Array.from({length:25},(_,i)=>row(1790429235+i,'8')).join('\n')).length,25);
 console.log('Raw experiment UI parser tests pass');

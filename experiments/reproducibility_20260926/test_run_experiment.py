@@ -38,6 +38,29 @@ class CollectorTests(unittest.TestCase):
         collector.fetch = lambda *args: b''
         return collector
 
+    def test_extended_run_checks_remaining_reagent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            collector = self.make_collector(directory)
+            collector.total_runs = 5
+            collector.state['config']['hcl_volume'] = 43
+            collector.expected_config = module.fixed_config(collector.state)
+            with self.assertRaises(RuntimeError):
+                collector.run_once(4, 1)
+            self.assertEqual(collector.sent, [])
+
+    def test_published_experiment_uses_one_normal_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            collector = self.make_collector(directory)
+            collector.raw_runs = False
+            old = collector.diagnostics
+            def normal(directory):
+                result = old(directory)
+                result['measurement']['raw_run'] = False
+                return result
+            collector.diagnostics = normal
+            collector.run_once(1, 1)
+            self.assertEqual(collector.sent, [{'type':'cmd','cmd':'k'}])
+
     def test_one_command_on_success(self):
         with tempfile.TemporaryDirectory() as directory:
             collector = self.make_collector(directory)

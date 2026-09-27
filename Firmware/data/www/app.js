@@ -4,7 +4,7 @@
   var MAX_SCHEDULES = 8;
 
   // Raw experiments are visible independently from retained control/history KH.
-  var rawHistoryLoading = false, rawHistoryRunId = null;
+  var rawHistoryLoading = false, rawHistoryRunId = null, rawHistoryRows = [];
   function parseRawAttempts(text) {
     return text.trim().split(/\r?\n/).map(function(line) {
       var c = line.split(',');
@@ -16,7 +16,7 @@
       return {ts:timestamp, id:id, kh:Number.isFinite(value) ? value : null,
         temp:Number.isFinite(temp) ? temp : null,
         status:c[5] === '1' ? 'Hardware fault' : !Number.isFinite(value) ? 'Failed' : c[4] === '1' ? 'Flagged' : 'Completed'};
-    }).filter(function(r) { return r !== null; }).sort(function(a,b) { return b.ts-a.ts; }).slice(0,20);
+    }).filter(function(r) { return r !== null; }).sort(function(a,b) { return b.ts-a.ts; });
   }
   function renderRawAttempts(rows) {
     var el = document.getElementById('raw-experiment-results');
@@ -48,7 +48,7 @@
       if (response.status === 404 || response.status === 204) return '';
       if (!response.ok) throw new Error('History request failed');
       return response.text();
-    }).then(function(text) { renderRawAttempts(parseRawAttempts(text)); }).catch(function() {
+    }).then(function(text) { rawHistoryRows = parseRawAttempts(text); renderRawAttempts(rawHistoryRows); renderKHChart(); }).catch(function() {
       setText('raw-experiment-results', 'Raw experiment history unavailable. Reconnect to retry.');
     }).finally(function() { rawHistoryLoading = false; });
   }
@@ -864,6 +864,9 @@
   function renderKHChart() {
     if (!khChart) return;
     var data = khHistoryData || [];
+    var cutoff = chartDays > 0 ? Date.now()/1000 - chartDays*86400 : 0;
+    var experiments = rawHistoryRows.filter(function(r) { return r.kh !== null && r.ts >= cutoff; }).map(function(r) { return {x:r.ts,y:r.kh}; }).sort(function(a,b) { return a.x-b.x; });
+    khChart.data.datasets[5].data = experiments;
     if (!data || data.length === 0) {
       khChart.data.labels = [];
       khChart.data.datasets[0].data = [];
@@ -871,6 +874,11 @@
       khChart.data.datasets[2].data = [];
       khChart.data.datasets[3].data = [];
       khChart.data.datasets[4].data = [];
+      if (experiments.length) {
+        khChart.options.scales.x.min = experiments[0].x;
+        khChart.options.scales.x.max = experiments[experiments.length-1].x;
+      }
+      delete khChart.options.scales.y.min; delete khChart.options.scales.y.max;
       khChart.update();
       return;
     }
@@ -971,7 +979,7 @@
     // Enforce minimum 1.5 dKH span on y-axis (include forecast points)
     var vals = khChart.data.datasets[0].data.map(function(p) { return p.y; }).filter(function(v) { return v != null; });
     var forecastVals = khChart.data.datasets[4].data.map(function(p) { return p.y; }).filter(function(v) { return v != null; });
-    vals = vals.concat(forecastVals);
+    vals = vals.concat(forecastVals, experiments.map(function(p) { return p.y; }));
     if (vals.length > 0) {
       var mn = Math.min.apply(null, vals);
       var mx = Math.max.apply(null, vals);
@@ -984,8 +992,9 @@
         delete khChart.options.scales.y.max;
       }
     }
-    khChart.options.scales.x.min = data[0][0];
+    khChart.options.scales.x.min = experiments.length ? Math.min(data[0][0],experiments[0].x) : data[0][0];
     var xMax = data[data.length - 1][0];
+    if (experiments.length) xMax = Math.max(xMax, experiments[experiments.length-1].x);
     if (predCurveData.length > 0) xMax = Math.max(xMax, predCurveData[predCurveData.length - 1][0]);
     khChart.options.scales.x.max = xMax;
     khChart.update();
@@ -1049,7 +1058,8 @@
         { label: 'Smooth', data: [], borderColor: '#0a84ff', borderWidth: 3, pointRadius: 0, showLine: true, cubicInterpolationMode: 'monotone', tension: 0.4, yAxisID: 'y', order: 2 },
         { label: 'Trend', data: [], borderColor: 'rgba(255,159,10,0.6)', borderWidth: 2, borderDash: [6,3], pointRadius: 0, showLine: true, tension: 0, spanGaps: true, yAxisID: 'y', order: 0 },
         { label: 'Forecast', data: [], borderColor: 'rgba(10,132,255,0.35)', borderWidth: 2, borderDash: [4,4], pointRadius: 0, showLine: true, cubicInterpolationMode: 'monotone', tension: 0.4, yAxisID: 'y', order: 2 },
-        { label: 'ForecastPts', data: [], backgroundColor: 'rgba(10,132,255,0.3)', borderColor: 'rgba(10,132,255,0.3)', borderWidth: 0, pointRadius: 4, showLine: false, yAxisID: 'y', order: 1 }
+        { label: 'ForecastPts', data: [], backgroundColor: 'rgba(10,132,255,0.3)', borderColor: 'rgba(10,132,255,0.3)', borderWidth: 0, pointRadius: 4, showLine: false, yAxisID: 'y', order: 1 },
+        { label: 'Experiment KH', data: [], backgroundColor: '#ff9f0a', borderColor: '#ff9f0a', pointRadius: 4, pointStyle: 'triangle', showLine: false, yAxisID: 'y', order: 0 }
       ] },
       options: {
         responsive: true, maintainAspectRatio: false, animation: false,

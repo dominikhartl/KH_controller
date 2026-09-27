@@ -144,12 +144,14 @@
         <div class="gd-body"><canvas id="chart-gran"></canvas></div>
       </details>
     </div>
-    <div class="card" style="padding:var(--s4);margin-top:var(--s3)">
-      <h3>Raw experiments</h3>
-      <p style="font-size:var(--t-xs);color:var(--text-secondary)">Latest 20 raw attempts. These results do not update the normal KH chart or aquarium-control value. Completed does not establish reproducibility; flagged and failed attempts remain visible.</p>
-      <div id="raw-experiment-results" style="overflow-x:auto">Loading raw experiments…</div>
-      <a href="/history/attempts.csv" download="kh_raw_attempts.csv" style="font-size:var(--t-xs)">Download attempt log</a>
-    </div>
+    <details class="acc" data-acc="experiment-history">
+      <summary><span class="acc-icon"></span><span class="acc-title">Experiment history</span><span class="acc-meta">saved measurements</span></summary>
+      <div class="acc-body">
+        <p class="hint">Experiment readings remain on the KH chart. Earlier raw readings use orange triangles.</p>
+        <div id="raw-experiment-results" style="overflow-x:auto">Loading measurements…</div>
+        <a href="/history/attempts.csv" download="kh_attempts.csv" class="export-btn">Download measurement log</a>
+      </div>
+    </details>
   </section>
 
   <!-- ============================== SETUP ============================== -->
@@ -340,7 +342,7 @@
           <button class="cmd-btn" id="btn-upload-fw" style="margin-top:var(--s2)">Upload Firmware</button>
         </div>
         <label>Update password<input type="password" id="ota-password" autocomplete="off"></label>
-        <p class="cfg-hint">Firmware updates preserve measurement history. Web assets are updated individually through the authenticated asset endpoint.</p>
+        <p class="cfg-hint">Firmware updates preserve measurement history and calibration.</p>
         <div id="ota-progress-section" style="display:none;margin-top:var(--s3)">
           <div class="progress-bar"><div class="progress-fill" id="ota-progress-fill"></div></div>
           <div class="progress-label" id="ota-progress-label">0%</div>
@@ -392,11 +394,11 @@
           <span class="probe-value" id="probe-cal-v">--</span>
         </div>
         <div class="probe-item">
-          <span class="probe-label">Gran slope / reference drift</span>
+          <span class="probe-label">Gran slope ratio</span>
           <span class="probe-value" id="probe-gran-slope">--</span>
         </div>
       </div>
-      <p class="cfg-hint">Gran slope / acid molarity and its reference drift are relative diagnostics. Changes can reflect pH calibration, acid chemistry, dosing or the fit window; they do not uniquely identify pump or tube faults.</p>
+      <p class="cfg-hint">Relative to the calibration reference; not a direct measure of tube condition.</p>
       <div class="probe-charts">
         <div class="probe-chart-container"><canvas id="chart-efficiency"></canvas></div>
         <div class="probe-chart-container"><canvas id="chart-noise"></canvas></div>
@@ -404,8 +406,9 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-title">Tools</div>
+    <details class="acc" data-acc="diagnostic-tools">
+      <summary><span class="acc-icon"></span><span class="acc-title">Maintenance &amp; diagnostics</span><span class="acc-meta">tests and cleaning</span></summary>
+      <div class="acc-body">
       <div class="tools-row">
         <button class="cmd-btn" data-cmd="cw" id="btn-clean-tube">Clean Tube</button>
         <button class="cmd-btn" data-cmd="precision" id="btn-precision-test">Precision Test</button>
@@ -428,7 +431,8 @@
         <a class="export-btn" id="hw-diag-dl" href="/api/hwdiag" download="hw_diagnostics.json" style="display:inline-flex;margin-bottom:var(--s2);min-height:32px;padding:6px 12px">Download Report (JSON)</a>
         <div id="hw-diag-summary" style="font-size:var(--t-xs)"></div>
       </div>
-    </div>
+      </div>
+    </details>
 
     <div class="card">
       <div class="card-title">System Info</div>
@@ -466,6 +470,6 @@
   </footer>
 
   <script src="chart.min.js?v=3"></script>
-  <script src="app.js?v=56"></script>
+  <script src="app.js?v=58"></script>
 </body>
 </html>

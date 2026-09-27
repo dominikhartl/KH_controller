@@ -198,11 +198,11 @@ class Collector:
         write_json(directory / 'outcome.json', outcome)
         try:
             self.wait_state(lambda msg: 'config' in msg and 'schedMode' in msg and idle(self.state), 30)
-            validate_run_state(self.state, self.expected_config, 4 - number)
+            validate_run_state(self.state, self.expected_config, getattr(self, 'total_runs', 3) + 1 - number)
             write_json(directory / 'state_before.json', self.state)
             outcome['command_sent'] = True  # Ambiguous delivery still counts as one command.
             write_json(directory / 'outcome.json', outcome)
-            self.send_once({'type': 'cmd', 'cmd': 'measure_raw'})
+            self.send_once({'type': 'cmd', 'cmd': 'measure_raw' if getattr(self, 'raw_runs', True) else 'k'})
             deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
             last_idle_check = float("-inf")
             while time.monotonic() < deadline:
@@ -218,8 +218,8 @@ class Collector:
                     run_id = measurement.get('run_id')
                     if not run_id or run_id == previous_id:
                         continue
-                    if measurement.get('raw_run') is not True:
-                        raise RuntimeError('New result is not a raw run')
+                    if measurement.get('raw_run') is not getattr(self, 'raw_runs', True):
+                        raise RuntimeError('New result does not match requested raw/published mode')
                     outcome['run_id'] = run_id
                     outcome['measurement'] = measurement
                     write_json(directory / 'state_after.json', self.state)
