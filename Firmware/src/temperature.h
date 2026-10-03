@@ -6,7 +6,7 @@ void initTemperature();
 float getWaterTemperatureC();
 // Atomic snapshot for other tasks; NAN until read or after failure. No hardware I/O.
 float getCachedWaterTemperatureC();
-// No detected sensor selects configured manual temperature; sensor failure remains NAN.
+// Absent or failed sensor uses the configured manual fallback temperature.
 float getMeasurementTemperatureC();
 bool hasTemperatureSensor();
 

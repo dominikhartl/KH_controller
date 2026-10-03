@@ -194,7 +194,7 @@
             <input type="number" id="cfg-sample_cal_revs" step="10" min="50" max="2200">
           </label>
           <label>Measured Volume (mL)
-            <input type="number" id="cfg-sample_cal_vol" data-explicit-save step="0.1" min="0.2" max="500" placeholder="weighed mL">
+            <input type="number" id="cfg-sample_cal_vol" data-explicit-save step="0.01" min="0.2" max="500" placeholder="weighed mL">
             <span id="sample-cal-current" class="cfg-hint"></span>
           </label>
         </div>
@@ -209,7 +209,7 @@
             <input type="number" id="cfg-cal_drops" readonly title="Set by the completed replay and measured-volume submission">
           </label>
           <label>Measured Volume (mL)
-            <input type="number" id="cfg-titration_vol" data-explicit-save step="0.1" min="1" max="100" placeholder="weighed mL">
+            <input type="number" id="cfg-titration_vol" data-explicit-save step="0.01" min="1" max="100" placeholder="weighed mL">
             <span id="titration-cal-current" class="cfg-hint"></span>
           </label>
         </div>
@@ -484,6 +484,6 @@
 
   <script src="chart.min.js?v=3"></script>
   <script src="activity-log.js?v=1"></script>
-  <script src="app.js?v=64"></script>
+  <script src="app.js?v=65"></script>
 </body>
 </html>

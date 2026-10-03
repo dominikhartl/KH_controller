@@ -11,13 +11,14 @@ using namespace std;
 struct Config {float getCalTempC(){return 25;} float getMeasTempC(){return 23;}} configStore;
 float nernstTempFactor;
 '''+s[a:b]+'''
-struct Sensors {float value=15; void begin(){} int getDeviceCount(){return 0;} void setResolution(int){} void setWaitForConversion(bool){} void requestTemperatures(){} float getTempCByIndex(int){return value;}} sensor;
+struct Sensors {float value=15; int failures=0,reads=0,count=0; void begin(){} int getDeviceCount(){return count;} void setResolution(int){} void setWaitForConversion(bool){} void requestTemperatures(){} float getTempCByIndex(int){++reads;if(failures>0){--failures;return -127;}return value;}} sensor;
 Sensors* sensors=&sensor; bool sensorFound=true;
 const float SENSOR_ERROR_FALLBACK_C=21,DEVICE_DISCONNECTED_C=-127;
-unsigned long millis(){return 100;}
+unsigned long clockMs=100; unsigned long millis(){return clockMs;}
 struct Log {void println(const char*){}} Serial;
 void publishMessage(const char*){}
-'''+t[t.index('static std::atomic'):t.index('void initTemperature()')]+t[c:d]+'''
+void delay(unsigned long){}
+'''+t[t.index('static std::atomic<float>'):t.index('void initTemperature()')]+t[c:]+'''
 int fails=0;void check(bool ok,const char* s){if(!ok){printf("FAIL: %s\\n",s);fails++;}}
 int main(){
 for(float temp:{15.f,21.f,25.f,30.f}){
@@ -29,10 +30,14 @@ for(float temp:{15.f,21.f,25.f,30.f}){
 check(getWaterTemperatureC()==15,"15 C preserved");
 check(getCachedWaterTemperatureC()==15,"cache reflects last valid sensor read");
 sensor.value=30;check(getWaterTemperatureC()==30,"30 C preserved");
-sensor.value=-127;check(isnan(getWaterTemperatureC()),"disconnect explicit");
+sensor.failures=2;sensor.reads=0;check(getWaterTemperatureC()==30,"two transient failures recovered");check(sensor.reads==3,"three attempts bounded");
+sensor.value=-127;check(getMeasurementTemperatureC()==23,"failed sensor uses configured fallback");check(isnan(getWaterTemperatureC()),"disconnect explicit");
 check(isnan(getCachedWaterTemperatureC()),"cache invalidated on failure");
 sensor.value=85;check(isnan(getWaterTemperatureC()),"POR explicit");
 sensorFound=false;check(isnan(getWaterTemperatureC()),"absence explicit");
+sensor.count=1;sensor.value=24;clockMs=31000;check(getMeasurementTemperatureC()==24,"sensor redetected after failure");
+check(hasTemperatureSensor(),"healthy status restored");
+sensors=nullptr;check(getMeasurementTemperatureC()==23,"initialization failure uses fallback");
 return fails?1:0;}
 '''
 with tempfile.TemporaryDirectory() as d:

@@ -729,7 +729,7 @@ void processPendingCommand() {
       updateNernstTempCorrection(pTemp);
       resetADCFilter();
       Serial.printf("Water temperature: %.1f °C%s\n", pTemp,
-                    hasTemperatureSensor() ? "" : " (default, no sensor)");
+                    hasTemperatureSensor() ? "" : " (configured fallback)");
       startStirrer();
       delay(STIRRER_WARMUP_MS);
 
@@ -1371,7 +1371,7 @@ KHResult measureKH() {
   // Read water temperature from sensor (or use default if no sensor)
   float waterTemp = getMeasurementTemperatureC();
   if (!isfinite(waterTemp)) {
-    publishError("Temperature sensor failed; measurement cancelled");
+    publishError("Temperature and configured fallback invalid; measurement cancelled");
     isMeasuringKH = false; setMeasPhase(0);
     return result;
   }
@@ -1379,7 +1379,7 @@ KHResult measureKH() {
   result.measurementTemp = waterTemp;
   updateNernstTempCorrection(waterTemp);  // Adjust calibration slopes for measurement temperature
   Serial.printf("Water temperature: %.1f °C%s\n", waterTemp,
-                hasTemperatureSensor() ? "" : " (default, no sensor)");
+                hasTemperatureSensor() ? "" : " (configured fallback)");
 
   // Configure stabilization from NVS and reset per-measurement stats
   setStabilizationTimeoutMs(configStore.getStabilizationTimeout());

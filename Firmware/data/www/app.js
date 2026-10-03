@@ -427,7 +427,7 @@
       setInput('cfg-gran_burst_accel', d.config.gran_burst_accel);
       setInput('cfg-fast_phase_rpm', d.config.fast_phase_rpm);
       setInput('cfg-sample_pump_rpm', d.config.sample_pump_rpm);
-      setText('sample-cal-current', d.config.sample_cal_vol > 0 ? '(current: ' + d.config.sample_cal_vol.toFixed(1) + ' mL)' : '');
+      setText('sample-cal-current', d.config.sample_cal_vol > 0 ? '(current: ' + d.config.sample_cal_vol.toFixed(2) + ' mL)' : '');
       setText('titration-cal-current', d.config.pending_titration_units > 0 ? 'Pending replay: ' + (d.config.pending_titration_units / 100) + ' revs — submit measured volume to apply' : (d.config.titration_vol > 0 ? '(current: ' + d.config.titration_vol.toFixed(2) + ' mL)' : ''));
       setInput('cfg-fill_brst_n', d.config.fill_brst_n);
       setInput('cfg-fill_pls_n', d.config.fill_pls_n);
