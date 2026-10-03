@@ -11,7 +11,7 @@ static const int mqtt_port = 1883;
 // Default device name (used as MQTT topic prefix / hostname)
 // Runtime name is stored in NVS and loaded into global `deviceName` at boot
 static const char DEFAULT_DEVICE_NAME[] = "KHpro";
-static const char FW_VERSION[] = "0.6.0";
+static const char FW_VERSION[] = "0.6.2";
 // Build timestamp — the only reliable way to tell WHICH build is deployed
 // (FW_VERSION is rarely bumped). Shown in /api/diagnostics and the boot message.
 static const char FW_BUILD[] = __DATE__ " " __TIME__;
@@ -67,7 +67,7 @@ static const int   FILL_PULSE_COUNT = 5;      // Default phase-2 flush pulse cou
 static const int MOTOR_STEPS_PER_UNIT = 16;      // Motor steps per titration unit
 static const int TITRATION_MIX_DELAY_FAST_MS = 200;  // Mixing delay far from endpoint
 static const int TITRATION_MIX_DELAY_GRAN_MS = 3500;   // Gran zone mixing (explicit stabilization follows)
-static const int MAX_TITRATION_UNITS = 50000;  // Absolute hard cap (user sets soft limit via max_acid_ml)
+static const int MAX_TITRATION_UNITS = 50000;  // Absolute hard cap (calibration-derived 12 dKH range sets the soft limit)
 static const int STIRRER_SPEED_PCT = 90;           // Stirrer duty cycle (%)
 static const float SAMPLE_MAX_RPM = 250.0f;        // Sample pump max speed (RPM)
 static const float TITRATE_MAX_RPM = 300.0f;       // Titration pump max speed (RPM)

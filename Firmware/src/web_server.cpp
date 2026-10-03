@@ -1,3 +1,4 @@
+#include "ui_validation.h"
 #include "web_server.h"
 #include "ha_discovery.h"
 #include "measurement.h"
@@ -90,6 +91,7 @@ struct PendingHistoryReq {
   uint32_t clientId;
   char sensor[12];
   int days;
+  uint32_t requestId;
 };
 static const int HIST_QUEUE_SIZE = 8;  // Ring buffer holds N-1 items; need >=5 for the 4 connect-burst requests
 static PendingHistoryReq histQueue[HIST_QUEUE_SIZE];
@@ -107,12 +109,18 @@ static uint16_t mesCount = 0;
 static const uint8_t LOG_BUF_MAX = 40;
 struct LogEntry {
   char type;       // 'm' = msg, 'e' = error
-  char text[96];
+  String text;    // Keep the complete message, including UTF-8 and diagnostic values.
   uint32_t ts;     // epoch seconds
+  uint32_t measurement; // 0 = system/other; scoped measurement identity
 };
 static LogEntry logBuffer[LOG_BUF_MAX];
 static uint8_t logCount = 0;   // total entries stored (up to LOG_BUF_MAX)
 static uint8_t logHead = 0;    // next write position
+ActivityContext measurementActivity;
+static uint32_t activityMeasurement() {
+  // AsyncTCP config/rejection messages are not measurement events.
+  return xPortGetCoreID() == 1 ? measurementActivity.current() : 0;
+}
 
 // In-memory cache for last Gran measurement (replayed to new clients on connect)
 static const uint8_t GRAN_BUF_MAX = 50;
@@ -149,14 +157,18 @@ static int predPointCount = 0;
 static float cachedKH = 0;
 static float cachedLastStartPH = 0;
 static float cachedHClVol = 0;
+static uint32_t acceptedKHTs = 0, samplePHTs = 0;
 
 void initBroadcastCache() {
   cachedKH = configStore.getLastKH();
   cachedLastStartPH = configStore.getLastStartPH();
   cachedHClVol = configStore.getHClVolume();
+  uint32_t ts[1]; float values[1];
+  if (getRecentKHValuesWithTime(ts, values, 1) > 0) acceptedKHTs = ts[0];
 }
-void updateCachedKH(float kh) { cachedKH = kh; }
+void updateCachedKH(float kh) { cachedKH = kh; acceptedKHTs = (uint32_t)time(nullptr); }
 void updateCachedLastStartPH(float sph) { cachedLastStartPH = sph; }
+void recordSamplePHTimestamp() { samplePHTs = (uint32_t)time(nullptr); }
 void updateCachedHClVol(float vol) { cachedHClVol = vol; }
 
 // Last measurement result (for diagnostics download)
@@ -179,6 +191,12 @@ void storeAnalysisPoints(const TitrationPoint* points, int count) {
   memcpy(analysisBuf, points, analysisCount * sizeof(TitrationPoint));
 }
 
+int copyAnalysisPoints(TitrationPoint* points, int capacity) {
+  int count = min(analysisCount, capacity);
+  if (count > 0) memcpy(points, analysisBuf, count * sizeof(TitrationPoint));
+  return count;
+}
+
 // Forward declarations for command/config handlers from main
 extern std::atomic<int> units;
 extern std::atomic<int> currentMeasPhase;
@@ -195,19 +213,18 @@ static void sendLogData(AsyncWebSocketClient* client);
 static void sendGranData(AsyncWebSocketClient* client);
 static void processHistoryRequest(const PendingHistoryReq& req);
 
-static void addLogEntry(char type, const char* text) {
+static void addLogEntry(char type, const char* text, uint32_t measurement = 0) {
   LogEntry& e = logBuffer[logHead];
   e.type = type;
-  strncpy(e.text, text, sizeof(e.text) - 1);
-  e.text[sizeof(e.text) - 1] = '\0';
+  e.measurement = measurement;
+  e.text = text;
   e.ts = (uint32_t)time(nullptr);
   logHead = (logHead + 1) % LOG_BUF_MAX;
   if (logCount < LOG_BUF_MAX) logCount++;
 }
 
 static void sendLogData(AsyncWebSocketClient* client) {
-  if (logCount == 0) return;
-
+  // Send empty snapshots too, so reboot/reconnect clears old browser entries.
   // Walk ring buffer oldest-first
   uint8_t start = (logCount < LOG_BUF_MAX) ? 0 : logHead;
   JsonDocument doc;
@@ -219,13 +236,15 @@ static void sendLogData(AsyncWebSocketClient* client) {
     entry["t"] = (logBuffer[idx].type == 'e') ? "error" : "msg";
     entry["text"] = logBuffer[idx].text;
     entry["ts"] = logBuffer[idx].ts;
+    entry["measurement"] = logBuffer[idx].measurement;
   }
 
-  static char buf[4096];
-  size_t written = serializeJson(doc, buf, sizeof(buf));
-  if (written > 0) {
-    client->text(buf);
-  }
+  // Allocate the measured JSON length: long messages and metadata must not
+  // silently truncate the snapshot into invalid JSON.
+  String payload;
+  payload.reserve(measureJson(doc) + 1);
+  serializeJson(doc, payload);
+  client->text(payload);
 }
 
 static void sendMesData(AsyncWebSocketClient* client) {
@@ -331,14 +350,19 @@ static int readCSVLine(File& f, char* buf, int bufSize) {
   return len;
 }
 
+static void sendHistoryFailure(uint32_t clientId, const char* sensor, uint32_t requestId, const char* reason) {
+  AsyncWebSocketClient* client=ws.client(clientId);
+  if(!client || client->status()!=WS_CONNECTED)return;
+  JsonDocument reply; reply["type"]="history";reply["sensor"]=sensor;
+  reply["requestId"]=requestId;reply["error"]=reason;
+  String payload;serializeJson(reply,payload);client->text(payload);
+}
+
 // Process a deferred getHistory request on Core 1.
 // Uses sscanf for CSV parsing (zero heap allocation) instead of String::substring().
 static void processHistoryRequest(const PendingHistoryReq& req) {
   if (ESP.getFreeHeap() < HEAP_CRITICAL_THRESHOLD) {
-    AsyncWebSocketClient* c = ws.client(req.clientId);
-    if (c && c->status() == WS_CONNECTED) {
-      c->text("{\"type\":\"error\",\"text\":\"Low memory — try again later\"}");
-    }
+    sendHistoryFailure(req.clientId,req.sensor,req.requestId,"Device memory low");
     Serial.printf("WARNING: History request skipped, heap=%u\n", ESP.getFreeHeap());
     return;
   }
@@ -354,9 +378,17 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
 
   char filename[32];
   snprintf(filename, sizeof(filename), "/history/%s.csv", sensor);
-  if (!LittleFS.exists(filename)) return;
+  if (!LittleFS.exists(filename)) {
+    AsyncWebSocketClient* c=ws.client(clientId);
+    if (c && c->status()==WS_CONNECTED) {
+      JsonDocument empty; empty["type"]="history"; empty["sensor"]=sensor;
+      empty["requestId"]=req.requestId; empty["data"].to<JsonArray>();
+      String payload; serializeJson(empty,payload); c->text(payload);
+    }
+    return;
+  }
   File f = LittleFS.open(filename, "r");
-  if (!f) return;
+  if (!f) {sendHistoryFailure(clientId,sensor,req.requestId,"Could not read history");return;}
 
   uint32_t cutoff = (uint32_t)time(nullptr) - ((uint32_t)days * 86400UL);
 
@@ -369,6 +401,7 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
   JsonDocument resp;
   resp["type"] = "history";
   resp["sensor"] = sensor;
+  resp["requestId"] = req.requestId;
   JsonArray dataArr = resp["data"].to<JsonArray>();
 
   char line[256];
@@ -417,10 +450,10 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
   }
   f.close();
 
-  // Serialize to static buffer — avoids heap-fragmenting String allocation
-  static char histBuf[12288];
-  size_t written = serializeJson(resp, histBuf, sizeof(histBuf));
-  if (written > 0) client->text(histBuf);
+  String payload;
+  payload.reserve(measureJson(resp)+1);
+  serializeJson(resp,payload);
+  client->text(payload);
 }
 
 // Called from loop() on Core 1 only — sends initial state to newly connected WebSocket clients
@@ -456,10 +489,25 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
 
     const char* type = doc["type"];
     if (!type) return;
+    auto mutationResult = [&](bool ok, const char* reason = "") {
+      JsonDocument reply;
+      const bool config = strcmp(type,"config")==0;
+      reply["type"] = config ? "configResult" : "scheduleResult";
+      reply["requestId"] = doc["requestId"] | 0U;
+      reply["ok"] = ok;
+      reply["reason"] = reason;
+      const char* key = doc["key"] | "";
+      if (config) {
+        reply["key"] = key;
+        if(ok && strcmp(key,"mqtt_pass")!=0)reply["value"]=doc["value"];
+        reply["rebootRequired"] = ok && (strcmp(key,"device_name")==0 || strcmp(key,"timezone")==0 || strcmp(key,"ph_sensor")==0 || strncmp(key,"mqtt_",5)==0);
+      }
+      String payload; serializeJson(reply,payload); client->text(payload);
+    };
     const bool mutation = strcmp(type, "config") == 0 || strcmp(type, "schedule") == 0;
     ConfigMutationGuard mutationGuard(mutation);
     if (mutation && !mutationGuard) {
-      client->text("{\"type\":\"error\",\"message\":\"Device busy: configuration rejected\"}");
+      mutationResult(false,"Device busy; try again when idle.");
       return;
     }
 
@@ -472,10 +520,8 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       if (!doc["value"].is<JsonVariant>()) return;
 
       // Helper: send config result to the requesting client
-      auto sendConfigResult = [&](const char* k, bool ok) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "{\"type\":\"configResult\",\"key\":\"%s\",\"ok\":%s}", k, ok ? "true" : "false");
-        client->text(buf);
+      auto sendConfigResult = [&](const char*, bool ok) {
+        mutationResult(ok,ok ? "" : "Value outside supported range or calibration could not be saved.");
       };
 
       // Device name is a string config — handle separately
@@ -513,7 +559,8 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       }
       if (strcmp(key, "mqtt_server") == 0 || strcmp(key, "mqtt_user") == 0 || strcmp(key, "mqtt_pass") == 0) {
         const char* val = doc["value"].as<const char*>();
-        if (!val) val = "";
+        size_t maxLength=strcmp(key,"mqtt_server")==0 ? 63 : 31;
+        if (!val || strlen(val)>maxLength) {sendConfigResult(key,false);return;}
         char srv[65], user[33], pass[33];
         configStore.getMqttServer(srv, sizeof(srv));
         configStore.getMqttUsername(user, sizeof(user));
@@ -529,7 +576,8 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
         return;
       }
       if (strcmp(key, "mqtt_port") == 0) {
-        int port = doc["value"] | 1883;
+        if(!doc["value"].is<double>() || !validUIConfigNumber(key,doc["value"].as<double>())) {sendConfigResult(key,false);return;}
+        int port = doc["value"].as<int>();
         if (port < 1 || port > 65535) { sendConfigResult(key, false); return; }
         char srv[65], user[33], pass[33];
         configStore.getMqttServer(srv, sizeof(srv));
@@ -542,6 +590,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
         return;
       }
 
+      if(!doc["value"].is<double>() || !validUIConfigNumber(key,doc["value"].as<double>())) {sendConfigResult(key,false);return;}
       float value = doc["value"];
       if (!isfinite(value)) { sendConfigResult(key, false); return; }
       bool saved = true;
@@ -551,7 +600,6 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
           saved = configStore.savePendingTitrationCalibration(value);
           if (saved) {
             configStore.setTitrationCalTimestamp((uint32_t)time(nullptr));
-            configStore.setSlopeRatioBase(NAN);
           }
         } else configStore.setTitrationVolume(value);
       }
@@ -576,7 +624,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       else if (strcmp(key, "scavenge") == 0) { configStore.setScavengeEnabled((int)value != 0); }
       else if (strcmp(key, "drop_ul") == 0) { configStore.setDropVolumeUL(value); }
       else if (strcmp(key, "gran_readings") == 0) { configStore.setGranReadings((int)value); }
-      else if (strcmp(key, "kh_ema_alpha") == 0) { configStore.setKHEMAAlpha(value); }
+      else if (strcmp(key, "kh_ema_alpha") == 0) { publishError("KH smoothing has been retired; MQTT publishes actual KH"); }
       else if (strcmp(key, "gran_burst_rpm") == 0)   { configStore.setGranBurstRPM(value); }
       else if (strcmp(key, "gran_burst_accel") == 0) { configStore.setGranBurstAccel((uint32_t)value); }
       else if (strcmp(key, "fast_phase_rpm") == 0) { configStore.setFastPhaseRPM(value); }
@@ -590,6 +638,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
         float oldRPM = configStore.getSampleCalRevsPerML();
         float oldVol = (oldRPM > 0) ? (float)calRevs / oldRPM : 0;
         float revsPerML = (float)calRevs / value;
+        if(revsPerML < .5f || revsPerML > 100.f){sendConfigResult(key,false);return;}
         configStore.setSampleCalRevsPerML(revsPerML);
         char buf[96];
         snprintf(buf, sizeof(buf), "Sample pump: %.2f revs/mL (%.1f -> %.1f mL @ %d revs)",
@@ -599,7 +648,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       }
       else if (strcmp(key, "fill_brst_n") == 0) { configStore.setFillBurstCount((int)value); }
       else if (strcmp(key, "fill_pls_n") == 0)  { configStore.setFillPulseCount((int)value); }
-      else if (strcmp(key, "max_acid_ml") == 0) { configStore.setMaxAcidML(value); }
+      else if (strcmp(key, "max_acid_ml") == 0) { publishError("Acid limit is calculated automatically from calibration"); }
       else if (strcmp(key, "fast_step_ul") == 0) { configStore.setFastStepUL((int)value); }
       else if (strcmp(key, "meas_temp_c") == 0) { configStore.setMeasTempC(value); }
       else if (strcmp(key, "buf_ph4") == 0 && value >= 3.0f && value <= 5.0f) {
@@ -642,6 +691,18 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
         stateDirty.store(true, std::memory_order_release);
       }
     } else if (strcmp(type, "schedule") == 0) {
+      bool valid=true;
+      if(!doc["mode"].isNull()) valid=doc["mode"].is<int>() && doc["mode"].as<int>()>=0 && doc["mode"].as<int>()<=2;
+      if(!doc["intervalHours"].isNull()) {
+        int h=doc["intervalHours"].as<int>();
+        valid=valid && doc["intervalHours"].is<int>() && (h==1||h==2||h==3||h==4||h==6||h==8||h==12||h==24);
+      }
+      if(!doc["anchorTime"].isNull()) valid=valid && doc["anchorTime"].is<int>() && doc["anchorTime"].as<int>()>=0 && doc["anchorTime"].as<int>()<=1439;
+      if(!doc["slots"].isNull()) {
+        valid=valid && doc["slots"].is<JsonArray>() && doc["slots"].size()<=8;
+        for(JsonVariant t:doc["slots"].as<JsonArray>()) valid=valid && t.is<int>() && t.as<int>()>=0 && t.as<int>()<=1439;
+      }
+      if(!valid){mutationResult(false,"Invalid schedule; choose valid times and interval.");return;}
       // Schedule mode (0=custom, 1=interval, 2=never)
       if (doc["mode"].is<JsonVariant>()) {
         configStore.setScheduleMode(doc["mode"].as<uint8_t>());
@@ -673,6 +734,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       }
       publishAllConfigStates();
       stateDirty.store(true, std::memory_order_release);
+      mutationResult(true);
     } else if (strcmp(type, "getHistory") == 0) {
       // Defer to Core 1 — file I/O + JSON serialization too heavy for AsyncTCP stack
       const char* sensor = doc["sensor"];
@@ -687,8 +749,9 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
         strncpy(histQueue[head].sensor, sensor, sizeof(histQueue[head].sensor) - 1);
         histQueue[head].sensor[sizeof(histQueue[head].sensor) - 1] = '\0';
         histQueue[head].days = days;
+        histQueue[head].requestId = doc["requestId"] | 0U;
         histQueueHead.store(next, std::memory_order_release);
-      }
+      } else sendHistoryFailure(client->id(),sensor,doc["requestId"] | 0U,"History queue full");
     }
   }
 }
@@ -927,12 +990,23 @@ void broadcastTitrationStart() {
   safeTextAll("{\"type\":\"mesStart\"}");
 }
 
+extern const char* currentUIOperation();
+
 void broadcastState() {
   if (ws.count() == 0) return;
 
   JsonDocument doc;
   doc["type"] = "state";
   doc["busy"] = isDeviceBusy();
+  doc["operation"] = currentUIOperation();
+  doc["khTs"] = acceptedKHTs; doc["samplePhTs"] = samplePHTs;
+  if (hasLastKHResult) {
+    JsonObject a=doc["latestAttempt"].to<JsonObject>();
+    a["ts"]=lastMeasTimestamp;
+    if (isfinite(lastKHResult.khValue)) a["value"]=lastKHResult.khValue;
+    a["status"]=(!isfinite(lastKHResult.khValue) || lastKHResult.hardwareFault) ? "failed" : lastKHResult.suspect ? "flagged" : lastKHResult.rawRun ? "raw" : "accepted";
+    a["reason"]=lastKHResult.hardwareFault ? "Hardware fault" : lastKHResult.suspect ? "Control value unchanged" : lastKHResult.rawRun ? "Control value unchanged" : "";
+  }
   doc["runId"] = lastKHResult.runId;
   doc["rawRun"] = lastKHResult.rawRun;
   doc["deviceName"] = deviceName;
@@ -1007,19 +1081,6 @@ void broadcastState() {
     if (avgNoise > 0) probe["noise"] = serialized(String(avgNoise, 1));
   }
   probe["health"] = getProbeHealth();
-  // Gran slope is a relative observation affected by pH scale, acid chemistry,
-  // dosing and fit window. Reference drift does not identify a pump/tube fault.
-  probe["granSlopeRatio"] = nullptr;
-  probe["granSlopeReference"] = nullptr;
-  probe["granSlopeDriftPct"] = nullptr;
-  if (hasLastKHResult && isfinite(lastKHResult.granSlopeRatio) && lastKHResult.granSlopeRatio > 0) {
-    probe["granSlopeRatio"] = serialized(String(lastKHResult.granSlopeRatio, 3));
-    float base = configStore.getSlopeRatioBase();
-    if (isfinite(base) && base > 0) {
-      probe["granSlopeReference"] = serialized(String(base, 3));
-      probe["granSlopeDriftPct"] = serialized(String((lastKHResult.granSlopeRatio / base - 1.0f) * 100.0f, 1));
-    }
-  }
   uint32_t calTs = configStore.getCalTimestamp();
   if (calTs > 0) {
     time_t now = time(nullptr);
@@ -1122,12 +1183,10 @@ void broadcastState() {
     sched.add(configStore.getScheduleTime(i));
   }
 
-  static char buf[3072];
-  size_t len = serializeJson(doc, buf, sizeof(buf));
-  if (len >= sizeof(buf) - 1) {
-    Serial.printf("WARNING: broadcastState JSON truncated! len=%u buf=%u\n", len, sizeof(buf));
-  }
-  safeTextAll(buf, len);
+  String payload;
+  payload.reserve(measureJson(doc)+1);
+  serializeJson(doc,payload);
+  safeTextAll(payload.c_str());
 }
 
 // Lightweight state broadcast for use during motor/measurement yield callbacks.
@@ -1145,14 +1204,14 @@ void broadcastStateLight() {
   int n = snprintf(buf, sizeof(buf),
     "{\"type\":\"state\",\"ph\":%s,\"startPh\":%s,\"units\":%d,"
     "\"uptime\":%lu,\"freeHeap\":%lu,\"heapMin\":%lu,"
-    "\"busy\":%s,\"measuring\":%s,\"measPhase\":%d,\"rssi\":%d,"
+    "\"operation\":\"%s\",\"busy\":%s,\"measuring\":%s,\"measPhase\":%d,\"rssi\":%d,"
     "\"wifiOk\":%s,\"mqttOk\":%s,\"ntpOk\":%s,"
     "\"stirrer\":%s,\"water_temp\":%s,\"temp_sensor\":%s,"
     "\"kh\":%.2f,\"lastStartPh\":%.2f,\"hclVol\":%.1f",
     phText, startText, units.load(),
     millis() / 1000,
     (unsigned long)ESP.getFreeHeap(), (unsigned long)heapMin,
-    isDeviceBusy() ? "true" : "false",
+    currentUIOperation(), isDeviceBusy() ? "true" : "false",
     isMeasuringKH.load() ? "true" : "false",
     currentMeasPhase.load(),
     wifiManager.getRSSI(),
@@ -1212,27 +1271,32 @@ void broadcastTitrationPH(float phVal, int unitsVal) {
 }
 
 void broadcastMessage(const char* msg) {
-  addLogEntry('m', msg);
+  uint32_t measurement = activityMeasurement();
+  addLogEntry('m', msg, measurement);
   if (ws.count() == 0) return;
   JsonDocument doc;
   doc["type"] = "msg";
   doc["text"] = msg;
-  // 256: a truncated multi-byte char makes an invalid-UTF8 WS frame (1007)
-  char buf[256];
-  serializeJson(doc, buf, sizeof(buf));
-  safeTextAll(buf);
+  doc["ts"] = (uint32_t)time(nullptr);
+  doc["measurement"] = measurement;
+  String payload;
+  serializeJson(doc, payload);
+  safeTextAll(payload.c_str());
 }
 
 void broadcastError(const char* msg) {
   if (!msg || msg[0] == '\0') return;  // Skip empty errors
-  addLogEntry('e', msg);
+  uint32_t measurement = activityMeasurement();
+  addLogEntry('e', msg, measurement);
   if (ws.count() == 0) return;
   JsonDocument doc;
   doc["type"] = "error";
   doc["text"] = msg;
-  char buf[256];
-  serializeJson(doc, buf, sizeof(buf));
-  safeTextAll(buf);
+  doc["ts"] = (uint32_t)time(nullptr);
+  doc["measurement"] = measurement;
+  String payload;
+  serializeJson(doc, payload);
+  safeTextAll(payload.c_str());
 }
 
 void broadcastMotorDiag(const char* json) {
@@ -1976,7 +2040,7 @@ void setupWebServer() {
 
   // Diagnostics JSON download — chunked to avoid large heap allocation
   server.on("/api/diagnostics", HTTP_GET, [](AsyncWebServerRequest* request) {
-    struct Cursor { int section = 0; uint16_t point = 0; KHResult result; bool available; };
+    struct Cursor { int section = 0; uint16_t point = 0; KHResult result; bool available; String event; size_t eventOffset = 0; };
     auto cursor = std::make_shared<Cursor>();
     cursor->result = lastKHResult; cursor->available = hasLastKHResult;
 
@@ -2209,30 +2273,32 @@ void setupWebServer() {
             ds = (logCount > 0) ? 11 : 12;
             break;
           }
-          case 11: { // Event log entries (batched)
-            int p = 0;
+          case 11: { // Stream complete event JSON, including across small chunks.
+            size_t p = 0;
             uint8_t st = (logCount < LOG_BUF_MAX) ? 0 : logHead;
-            while (dp < logCount && p < (int)maxLen - 160) {
-              uint8_t idx = (st + dp) % LOG_BUF_MAX;
-              if (dp > 0) p += snprintf(b + p, maxLen - p, ",");
-              // JSON-escape quotes and backslashes in log text
-              char esc[200];
-              int e = 0;
-              for (int j = 0; logBuffer[idx].text[j] && e < 198; j++) {
-                char c = logBuffer[idx].text[j];
-                if (c == '"' || c == '\\') esc[e++] = '\\';
-                esc[e++] = c;
+            while (dp < logCount && p < maxLen) {
+              if (cursor->event.length() == 0) {
+                uint8_t idx = (st + dp) % LOG_BUF_MAX;
+                JsonDocument entry;
+                entry["type"] = logBuffer[idx].type == 'e' ? "error" : "msg";
+                entry["text"] = logBuffer[idx].text;
+                entry["ts"] = logBuffer[idx].ts;
+                entry["measurement"] = logBuffer[idx].measurement;
+                serializeJson(entry, cursor->event);
+                if (dp > 0) cursor->event = String(",") + cursor->event;
+                cursor->eventOffset = 0;
               }
-              esc[e] = '\0';
-              p += snprintf(b + p, maxLen - p,
-                "{\"type\":\"%s\",\"text\":\"%s\",\"ts\":%u}",
-                logBuffer[idx].type == 'e' ? "error" : "msg",
-                esc, logBuffer[idx].ts);
-              dp++;
+              size_t take = std::min(maxLen - p, cursor->event.length() - cursor->eventOffset);
+              memcpy(b + p, cursor->event.c_str() + cursor->eventOffset, take);
+              p += take;
+              cursor->eventOffset += take;
+              if (cursor->eventOffset == cursor->event.length()) {
+                cursor->event = "";
+                dp++;
+              }
             }
-            n = p;
             if (dp >= logCount) ds = 12;
-            break;
+            return p; // Raw bytes may fill maxLen; no terminator is required.
           }
           case 12: { // Close event log + close JSON
             n = snprintf(b, maxLen, "]}");
@@ -2352,7 +2418,7 @@ static void receiveUpload(AsyncWebServerRequest* request, size_t index, uint8_t*
     String name;
     if (assets) {
       name = request->hasParam("name") ? request->getParam("name")->value() : "";
-      if (name != "app.js" && name != "index.html" && name != "style.css") return;
+      if (name != "app.js" && name != "activity-log.js" && name != "index.html" && name != "style.css") return;
     } else {
       String kind = request->hasParam("type") ? request->getParam("type")->value() : "firmware";
       if (kind != "firmware") return; // Filesystem image uploads would destroy retained data.

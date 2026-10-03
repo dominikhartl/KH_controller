@@ -5,51 +5,56 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#000000">
   <title>KH Controller</title>
-  <link rel="stylesheet" href="style.css?v=7">
+  <link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
   <header>
     <h1 id="device-title">KH Controller</h1>
     <div class="status-icons">
-      <span id="ind-wifi" class="si" title="WiFi">
+      <span id="ind-wifi" class="si" role="img" aria-label="WiFi: unknown" title="WiFi">
         <svg viewBox="0 0 20 16" width="14" height="11"><path d="M10 14a1.5 1.5 0 100-3 1.5 1.5 0 000 3z" fill="currentColor"/><path d="M6 9.5a5.5 5.5 0 018 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M2.5 6a10.5 10.5 0 0115 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
       </span>
-      <span id="ind-mqtt" class="si" title="MQTT">
+      <span id="ind-mqtt" class="si" role="img" aria-label="MQTT: unknown" title="MQTT">
         <svg viewBox="0 0 16 15" width="13" height="12"><path d="M1 1h14v9H8l-3 3v-3H1z" fill="currentColor"/></svg>
       </span>
-      <span id="ind-ntp" class="si" title="NTP">
+      <span id="ind-ntp" class="si" role="img" aria-label="Clock synchronization: unknown" title="NTP">
         <svg viewBox="0 0 16 16" width="13" height="13"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 4.5V8l2.5 1.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
       </span>
-      <span id="ind-ws" class="si" title="WebSocket">
+      <span id="ind-ws" class="si" role="img" aria-label="Device connection: unknown" title="WebSocket">
         <svg viewBox="0 0 12 16" width="10" height="13"><path d="M7 1L3 9h3l-1 6 5-8H7z" fill="currentColor"/></svg>
       </span>
-      <span id="ind-probe" class="si" title="Probe Health">
+      <span id="ind-probe" class="si" role="img" aria-label="Probe health: unknown" title="Probe Health">
         <svg viewBox="0 0 12 24" width="8" height="16"><rect x="3" y="0" width="6" height="14" rx="3" fill="currentColor"/><rect x="5" y="14" width="2" height="10" fill="currentColor"/></svg>
       </span>
     </div>
   </header>
 
-  <nav class="page-nav" role="tablist">
-    <button class="page-tab active" data-page="overview" role="tab">Overview</button>
-    <button class="page-tab" data-page="history" role="tab">History</button>
-    <button class="page-tab" data-page="setup" role="tab">Setup</button>
-    <button class="page-tab" data-page="system" role="tab">System</button>
+  <nav class="page-nav" role="tablist" aria-label="Main navigation">
+    <button class="page-tab active" data-page="overview" id="page-tab-overview" aria-controls="page-panel-overview" role="tab">Overview</button>
+    <button class="page-tab" data-page="history" id="page-tab-history" aria-controls="page-panel-history" role="tab">History</button>
+    <button class="page-tab" data-page="setup" id="page-tab-setup" aria-controls="page-panel-setup" role="tab">Setup</button>
+    <button class="page-tab" data-page="system" id="page-tab-system" aria-controls="page-panel-system" role="tab">System</button>
   </nav>
 
-  <div id="live-banner" class="live-banner" title="Tap to view live curve">
+  <p id="connection-status" class="connection-status" role="status">Connecting… readings may be stale.</p>
+  <p id="command-status" class="command-status" role="status"></p>
+  <button id="stop-operation" class="cmd-btn warn" data-cmd="abort" hidden>Stop current operation</button>
+
+  <button type="button" id="live-banner" class="live-banner" title="Tap to view live curve">
     <span class="lb-label" id="live-banner-label">Measuring KH…</span>
-    <div class="lb-bar"><div class="lb-fill" id="live-banner-fill"></div></div>
+    <span class="lb-bar"><span class="lb-fill" id="live-banner-fill"></span></span>
     <span class="lb-value" id="live-banner-value">--</span>
-  </div>
+  </button>
 
   <!-- ============================== OVERVIEW ============================== -->
-  <section class="page-section active" data-page="overview">
+  <section class="page-section active" data-page="overview" id="page-panel-overview" role="tabpanel" aria-labelledby="page-tab-overview">
     <div class="hero">
       <div class="hero-card">
         <span class="hc-label">Carbonate Hardness</span>
         <div><span class="hc-value" id="val-kh">--</span><span class="hc-unit">dKH</span></div>
+        <div class="hc-time" id="kh-meta">Last accepted KH: time unavailable</div>
         <div class="hc-spark">
-          <canvas id="spark-kh"></canvas>
+          <canvas role="img" aria-label="Seven day KH overview" id="spark-kh"></canvas>
           <div class="hc-spark-range">
             <span id="spark-kh-max">--</span>
             <span id="spark-kh-min">--</span>
@@ -61,10 +66,10 @@
         </div>
       </div>
       <div class="hero-card">
-        <span class="hc-label">pH</span>
+        <span class="hc-label">Sample pH</span>
         <div><span class="hc-value" id="val-ph">--</span></div>
         <div class="hc-spark">
-          <canvas id="spark-ph"></canvas>
+          <canvas role="img" aria-label="Seven day sample pH overview" id="spark-ph"></canvas>
           <div class="hc-spark-range">
             <span id="spark-ph-max">--</span>
             <span id="spark-ph-min">--</span>
@@ -79,32 +84,35 @@
 
     <div class="metric-row">
       <div class="metric-card">
-        <span class="mc-label">Measured pH</span>
+        <span class="mc-label">Chamber pH</span>
         <span class="mc-value" id="val-mesph">--</span>
         <span class="mc-sub">latest</span>
-        <button class="cmd-btn primary in-card" data-cmd="p">Measure</button>
+        <button class="cmd-btn primary in-card" data-cmd="p">Measure pH</button>
       </div>
-      <div class="metric-card metric-card-link" id="hcl-card" role="button" tabindex="0" title="Tap to edit volume">
-        <span class="mc-label">HCl</span>
+      <div class="metric-card" id="hcl-card">
+        <span class="mc-label">HCl remaining</span>
         <span class="mc-value"><span id="val-hcl">--</span> <small style="font-size:.55em;color:var(--text-tertiary);font-weight:500">mL</small></span>
-        <div class="hcl-bar"><span id="hcl-fill"></span></div>
-        <button class="cmd-btn primary in-card" data-cmd="f">Fill</button>
+
+        <button id="edit-hcl" class="text-button">Edit volume</button>
+        <button class="cmd-btn primary in-card" data-cmd="f">Prime tube</button>
       </div>
       <div class="metric-card" id="next-meas-card">
         <span class="mc-label">Next measurement</span>
         <a href="#setup" class="mc-value next-meas-link" id="next-meas-link"><span id="next-meas">--</span></a>
-        <button class="cmd-btn primary in-card" data-cmd="k">Measure</button>
+        <button class="cmd-btn primary in-card" data-cmd="k">Measure KH</button>
       </div>
     </div>
 
+    <div id="hcl-editor" class="card" hidden><label>Remaining acid (mL)<input type="number" id="cfg-hcl_volume" min="0" max="20000" step="1" data-explicit-save></label><div class="btn-row"><button class="cmd-btn" data-save-config="hcl_volume">Save volume</button><button class="cmd-btn" id="cancel-hcl">Cancel</button></div></div>
+    <p id="latest-attempt" class="cfg-hint"></p>
     <div id="alerts" class="alerts"></div>
   </section>
 
   <!-- ============================== HISTORY ============================== -->
-  <section class="page-section" data-page="history">
+  <section class="page-section" data-page="history" id="page-panel-history" role="tabpanel" aria-labelledby="page-tab-history">
     <div class="card chart-card">
       <div class="chart-toolbar">
-        <div class="seg" role="tablist">
+        <div class="seg" role="tablist" aria-label="History view">
           <button class="tab active" data-tab="kh" role="tab">KH</button>
           <button class="tab" data-tab="ph" role="tab">pH</button>
           <button class="tab" data-tab="gran" role="tab">Gran</button>
@@ -118,14 +126,15 @@
         </div>
       </div>
 
+      <p id="history-status" class="cfg-hint" role="status"></p>
       <div class="chart-container">
-        <canvas id="chart-kh"></canvas>
-        <canvas id="chart-ph" style="display:none"></canvas>
-        <canvas id="chart-live" style="display:none"></canvas>
-        <canvas id="chart-gran-hist" style="display:none"></canvas>
+        <canvas role="img" aria-label="KH history, dKH over time" id="chart-kh"></canvas>
+        <canvas role="img" aria-label="Sample pH history over time" id="chart-ph" style="display:none"></canvas>
+        <canvas role="img" aria-label="Titration pH by acid volume, mL" id="chart-live" style="display:none"></canvas>
+        <canvas role="img" aria-label="Gran fit R squared and endpoint pH history" id="chart-gran-hist" style="display:none"></canvas>
       </div>
 
-      <div id="kh-layers" class="kh-layers">
+      <div id="kh-layers" class="kh-layers" aria-label="KH chart layers; Score shows heuristic quality">
         <label><input type="checkbox" id="kh-show-points" checked> Points</label>
         <label><input type="checkbox" id="kh-show-smooth" checked> Smooth</label>
         <label><input type="checkbox" id="kh-show-trend" checked> Trend</label>
@@ -136,26 +145,18 @@
       <div id="kh-trend" class="chart-sub">Trend: <strong id="val-kh-slope-h">--</strong> dKH/day</div>
       <div id="gran-info" class="gran-info" style="display:none"></div>
       <div id="gran-quality" class="gran-quality" style="display:none">
-        <span>Confidence: <strong id="val-confidence">--</strong></span>
+        <span>Confidence: <strong id="val-confidence">--</strong></span><p class="history-explanation">Heuristic fit quality, not an accuracy probability.</p>
       </div>
 
       <details class="gran-details" id="gran-details" style="display:none">
         <summary>Last titration curve</summary>
-        <div class="gd-body"><canvas id="chart-gran"></canvas></div>
+        <div class="gd-body"><canvas role="img" aria-label="Last Gran titration scatter, fitted line, window and equivalence point" id="chart-gran"></canvas></div>
       </details>
     </div>
-    <details class="acc" data-acc="experiment-history">
-      <summary><span class="acc-icon"></span><span class="acc-title">Experiment history</span><span class="acc-meta">saved measurements</span></summary>
-      <div class="acc-body">
-        <p class="hint">Experiment readings remain on the KH chart. Earlier raw readings use orange triangles.</p>
-        <div id="raw-experiment-results" style="overflow-x:auto">Loading measurements…</div>
-        <a href="/history/attempts.csv" download="kh_attempts.csv" class="export-btn">Download measurement log</a>
-      </div>
-    </details>
   </section>
 
   <!-- ============================== SETUP ============================== -->
-  <section class="page-section" data-page="setup">
+  <section class="page-section" data-page="setup" id="page-panel-setup" role="tabpanel" aria-labelledby="page-tab-setup">
     <details class="acc" open data-acc="cal">
       <summary><span class="acc-icon"></span><span class="acc-title">Calibration</span><span class="acc-meta" id="cal-acc-meta"></span></summary>
       <div class="acc-body">
@@ -166,6 +167,7 @@
           Base Slope: <b id="ezo-base-slope">--</b>%
           <br>EZO calibration order: pH 7 first, then pH 4, then pH 10
         </div>
+        <p class="hint">Rinse the probe, place it in the selected buffer, then wait for a stable reading. EZO pH 7 calibration clears previous points.</p>
         <div class="cal-ph-grid">
           <div class="cal-ph-col">
             <button class="cmd-btn cal-4" data-cmd="4">Cal pH 4</button>
@@ -185,29 +187,33 @@
         </div>
 
         <h4>Sample Pump <span class="cal-age-badge" id="sample-cal-age"></span></h4>
-        <button class="cmd-btn" data-cmd="cs" id="btn-sample-cal" style="margin-bottom:var(--s2)">Calibrate Sample Pump</button>
+        <button class="cmd-btn" data-cmd="cs" id="btn-sample-cal" style="margin-bottom:var(--s2)">Run sample calibration</button>
+        <p class="hint">Collect the dispensed water, measure the volume, then enter and save it below.</p>
         <div class="config-grid">
           <label>Calibration Revolutions
             <input type="number" id="cfg-sample_cal_revs" step="10" min="50" max="2200">
           </label>
           <label>Measured Volume (mL)
-            <input type="number" id="cfg-sample_cal_vol" step="0.1" min="0.1" max="500" placeholder="weighed mL">
+            <input type="number" id="cfg-sample_cal_vol" data-explicit-save step="0.1" min="0.2" max="500" placeholder="weighed mL">
             <span id="sample-cal-current" class="cfg-hint"></span>
           </label>
         </div>
+        <button class="cmd-btn" data-save-config="sample_cal_vol">Save measured volume</button>
         <div id="sample-cal-info" class="cal-info"></div>
 
         <h4>Titration Pump <span class="cal-age-badge" id="titration-cal-age"></span></h4>
-        <button class="cmd-btn" data-cmd="t" style="margin-bottom:var(--s2)">Calibrate Titration Pump</button>
+        <button class="cmd-btn" data-cmd="t" style="margin-bottom:var(--s2)">Run titration calibration</button>
+        <p class="hint">Replay → measure collected volume → save. Pending replay units become active only after saving the measured volume.</p>
         <div class="config-grid">
           <label>Active calibration revolutions
             <input type="number" id="cfg-cal_drops" readonly title="Set by the completed replay and measured-volume submission">
           </label>
           <label>Measured Volume (mL)
-            <input type="number" id="cfg-titration_vol" step="0.1" min="1" max="100" placeholder="weighed mL">
+            <input type="number" id="cfg-titration_vol" data-explicit-save step="0.1" min="1" max="100" placeholder="weighed mL">
             <span id="titration-cal-current" class="cfg-hint"></span>
           </label>
         </div>
+        <button class="cmd-btn" data-save-config="titration_vol">Save measured volume</button>
         <div id="titration-cal-info" class="cal-info"></div>
       </div>
     </details>
@@ -252,6 +258,8 @@
           </div>
           <div class="interval-preview" id="interval-preview"></div>
         </div>
+        <p class="cfg-hint" id="schedule-timezone"></p>
+        <p id="schedule-feedback" class="config-fb" role="status"></p>
         <div class="next-meas">Next: <span id="next-meas-setup">--</span></div>
       </div>
     </details>
@@ -261,25 +269,7 @@
       <div class="acc-body">
         <div class="config-grid">
           <label>Device Name<input type="text" id="cfg-device_name" maxlength="20" pattern="[A-Za-z0-9\-]+" title="Letters, numbers, hyphens only"></label>
-          <label>Measurement Temp (&deg;C)<input type="number" id="cfg-meas_temp_c" step="0.5" min="0" max="40"></label>
-          <label>KH Trend Window (h)<input type="number" id="cfg-slope_hours" step="1" min="24" max="168"></label>
-          <label>Smooth Half-Life (h, 0=auto)<input type="number" id="ui-smooth-halflife" step="1" min="0" max="48" value="0" class="ui-only"></label>
-          <label>Wash Cycles<input type="number" id="cfg-num_washes" step="1" min="1" max="5"></label>
-          <label>Scavenge Pass
-            <select id="cfg-scavenge">
-              <option value="0">Off</option>
-              <option value="1">On</option>
-            </select>
-          </label>
-          <label>KH EMA Alpha<input type="number" id="cfg-kh_ema_alpha" step="0.05" min="0.1" max="1.0"></label>
-          <label>pH Sensor
-            <select id="cfg-ph_sensor">
-              <option value="0">Auto</option>
-              <option value="1">Internal ADC</option>
-              <option value="2">ADS1115</option>
-              <option value="3">EZO pH</option>
-            </select>
-          </label>
+          <label id="manual-temperature-setting">Fallback temperature (&deg;C)<input type="number" id="cfg-meas_temp_c" step="0.5" min="0" max="40"></label>
         </div>
       </div>
     </details>
@@ -296,8 +286,19 @@
       </div>
     </details>
 
+    <details class="acc" data-acc="measurement-settings"><summary><span class="acc-title">Measurement settings</span></summary><div class="acc-body"><p id="measurement-setup-summary">Loading measurement setup…</p><h4>Titration</h4><div class="config-grid">
+          <label>Acid dose per step (µL)<input type="number" id="cfg-drop_ul" step="1" min="5" max="200"></label>
+          <label>Mixing time (ms)<input type="number" id="cfg-mix_delay" step="100" min="500" max="10000"></label>
+</div>
+<p>Measurement range: up to 12 dKH. Calculated acid limit: <strong id="calculated-acid-limit">—</strong> (includes endpoint completion allowance).</p>
+</div></details>
+    <details class="acc" data-acc="chart-settings"><summary><span class="acc-title">Chart settings</span></summary><div class="acc-body"><h4>Display</h4><div class="config-grid">
+          <label>KH Trend Window (h)<input type="number" id="cfg-slope_hours" step="1" min="24" max="168"></label>
+          <label>Smooth Half-Life (h, 0=auto)<input type="number" id="ui-smooth-halflife" step="1" min="0" max="48" value="0" class="ui-only"></label>
+</div>
+</div></details>
     <details class="acc" data-acc="advanced">
-      <summary><span class="acc-icon"></span><span class="acc-title">Advanced</span><span class="acc-meta">tune only if you know why</span></summary>
+      <summary><span class="acc-icon"></span><span class="acc-title">Service settings</span><span class="acc-meta">acquisition, sample preparation and hardware</span></summary>
       <div class="acc-body">
         <h4>Titration</h4>
         <div class="config-grid">
@@ -309,28 +310,41 @@
           </label>
           <label>Min Start pH<input type="number" id="cfg-min_start_ph" step="0.1" min="6.0" max="9.0"></label>
           <label>Fast Phase pH<input type="number" id="cfg-fast_ph" step="0.1" min="4.0" max="7.0"></label>
-          <label>Max Acid Volume (mL)<input type="number" id="cfg-max_acid_ml" step="1" min="5" max="100"></label>
           <label>Stabilization Timeout (ms)<input type="number" id="cfg-stab_timeout" step="100" min="500" max="5000"></label>
-          <label>Mix Delay (ms)<input type="number" id="cfg-mix_delay" step="100" min="500" max="10000"></label>
           <label>Gran Readings / Step<input type="number" id="cfg-gran_readings" step="1" min="3" max="50"></label>
           <label>Min R² Cutoff<input type="number" id="cfg-gran_min_r2" step="0.001" min="0.990" max="1.000"></label>
         </div>
 
+<h4>Sample preparation</h4><div class="config-grid">
+          <label>Wash Cycles<input type="number" id="cfg-num_washes" step="1" min="1" max="5"></label>
+          <label>Scavenge Pass
+            <select id="cfg-scavenge">
+              <option value="0">Off</option>
+              <option value="1">On</option>
+            </select>
+          </label>
+</div>
+<h4>Hardware</h4><div class="config-grid">
+          <label>pH Sensor
+            <select id="cfg-ph_sensor">
+              <option value="0">Auto</option>
+              <option value="1">Internal ADC</option>
+              <option value="2">ADS1115</option>
+              <option value="3">EZO pH</option>
+            </select>
+          </label>
+</div>
         <h4>Pumps</h4>
         <div class="config-grid">
           <label>Sample Pump RPM<input type="number" id="cfg-sample_pump_rpm" step="5" min="20" max="250"></label>
           <label>Fill detach bursts (×50 uL)<input type="number" id="cfg-fill_brst_n" step="1" min="0" max="30"></label>
           <label>Fill flush pulses (×1 mL)<input type="number" id="cfg-fill_pls_n" step="1" min="0" max="20"></label>
           <label>Fast Phase RPM<input type="number" id="cfg-fast_phase_rpm" step="5" min="10" max="150"></label>
-          <label>Drop Size (uL)<input type="number" id="cfg-drop_ul" step="1" min="5" max="200"></label>
           <label>Fast Step Size (uL)<input type="number" id="cfg-fast_step_ul" step="10" min="50" max="2000"></label>
           <label>Gran Burst RPM<input type="number" id="cfg-gran_burst_rpm" step="5" min="80" max="250"></label>
           <label>Gran Burst Accel (steps/s²)<input type="number" id="cfg-gran_burst_accel" step="10000" min="50000" max="500000"></label>
         </div>
 
-        <h4>Gran Burst Test</h4>
-        <button class="cmd-btn" data-cmd="gran_test" id="btn-gran-test">Test 5 Drops</button>
-        <p class="hint">Dispenses 5 × Gran burst drops using current burst settings.</p>
       </div>
     </details>
 
@@ -353,7 +367,7 @@
   </section>
 
   <!-- ============================== SYSTEM ============================== -->
-  <section class="page-section" data-page="system">
+  <section class="page-section" data-page="system" id="page-panel-system" role="tabpanel" aria-labelledby="page-tab-system">
     <div class="card">
       <div class="card-title">Probe Health</div>
       <div class="probe-grid">
@@ -393,36 +407,34 @@
           <span class="probe-label">Cal mV (4/7/10)</span>
           <span class="probe-value" id="probe-cal-v">--</span>
         </div>
-        <div class="probe-item">
-          <span class="probe-label">Gran slope ratio</span>
-          <span class="probe-value" id="probe-gran-slope">--</span>
-        </div>
       </div>
-      <p class="cfg-hint">Relative to the calibration reference; not a direct measure of tube condition.</p>
       <div class="probe-charts">
-        <div class="probe-chart-container"><canvas id="chart-efficiency"></canvas></div>
-        <div class="probe-chart-container"><canvas id="chart-noise"></canvas></div>
-        <div class="probe-chart-container"><canvas id="chart-slope"></canvas></div>
+        <div class="probe-chart-container"><canvas role="img" aria-label="Probe asymmetry history, percent" id="chart-efficiency"></canvas></div>
+        <div class="probe-chart-container"><canvas role="img" aria-label="Probe noise history, millivolts" id="chart-noise"></canvas></div>
       </div>
     </div>
 
     <details class="acc" data-acc="diagnostic-tools">
       <summary><span class="acc-icon"></span><span class="acc-title">Maintenance &amp; diagnostics</span><span class="acc-meta">tests and cleaning</span></summary>
-      <div class="acc-body">
+      <div class="acc-body">        <h4>Gran Burst Test</h4>
+        <button class="cmd-btn" data-cmd="gran_test" id="btn-gran-test">Test 5 Drops</button>
+        <p class="hint">Dispenses 5 × Gran burst drops using current burst settings.</p>
+
       <div class="tools-row">
         <button class="cmd-btn" data-cmd="cw" id="btn-clean-tube">Clean Tube</button>
         <button class="cmd-btn" data-cmd="precision" id="btn-precision-test">Precision Test</button>
         <button class="cmd-btn" data-cmd="H" id="btn-hw-diag">Full Diagnostics</button>
       </div>
+      <p class="hint">Precision: 3 full measurements, consumes sample water and acid; results do not update control KH. Full diagnostics: approximately 2 minutes.</p>
       <h4 style="font-size:var(--t-xs);font-weight:600;color:var(--text-secondary);text-transform:uppercase;letter-spacing:.05em;margin:var(--s4) 0 var(--s2);padding-top:var(--s3);border-top:1px solid var(--border-soft)">Motor Ramp Test</h4>
-      <p class="hint" style="margin:0 0 var(--s2)">Finds safe max RPM per pump. Listen for unusual noise. ~30 s.</p>
+      <p class="hint" style="margin:0 0 var(--s2)">Runs the selected pump to find safe max RPM. Collect displaced fluid and listen for unusual noise. ~30 s; does not change pump calibration.</p>
       <div class="btn-row">
         <button class="cmd-btn" data-cmd="ds" id="btn-motor-diag-sample">Sample Pump</button>
         <button class="cmd-btn" data-cmd="dt" id="btn-motor-diag-titrate">Titration Pump</button>
       </div>
 
       <div id="precision-status" class="tool-result"></div>
-      <canvas id="precision-chart" style="display:none;max-height:180px;margin-top:var(--s3)"></canvas>
+      <canvas role="img" aria-label="Precision history: standard deviation and range, dKH" id="precision-chart" style="display:none;max-height:180px;margin-top:var(--s3)"></canvas>
       <div id="precision-result" class="tool-result"></div>
       <div id="motor-diag-progress" class="tool-result"></div>
       <div id="motor-diag-results" class="tool-result"></div>
@@ -456,6 +468,7 @@
 
     <div class="card">
       <div class="card-title">Activity</div>
+      <p class="cfg-hint">Latest 40 retained messages. Groups are expanded by default; earlier entries may no longer be available.</p>
       <div class="log-container" id="log-container"></div>
     </div>
 
@@ -470,6 +483,7 @@
   </footer>
 
   <script src="chart.min.js?v=3"></script>
-  <script src="app.js?v=58"></script>
+  <script src="activity-log.js?v=1"></script>
+  <script src="app.js?v=64"></script>
 </body>
 </html>

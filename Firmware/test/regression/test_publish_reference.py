@@ -52,23 +52,13 @@ int main(){
  KHResult r;
  const float score=computeConfidence(.999f,true,20,0,"Good",.2f,1,0,20,1.f);
  assert(near(score,computeConfidence(.999f,true,20,0,"Good",.2f,1,0,20,.56f)));
- // An accepted .56 observation refreshes a pre-calibration reference after EITHER calibration.
- for(int calibration=0;calibration<2;++calibration){
-   configStore=Store{};
-   if(calibration==0) configStore.titrCal=2; else configStore.phCal=2;
+ // Retired slope-baseline tracking must not affect accepted control observations.
+ // Accepted KH and cross-validation statistics still update for every ratio.
+ for(float ratio : {.56f,1.f,0.f,-1.f,NAN,INFINITY}){
+   configStore=Store{}; configStore.titrCal=2; configStore.phCal=3;r=KHResult{};r.granSlopeRatio=ratio;
    publishKHResult(r);
-   assert(near(configStore.base,.56f)); assert(configStore.baseTs>2);
-   assert(near(configStore.cv,.12f)); assert(near(configStore.kh,8));
- }
- // A reference established after both calibrations remains stable.
- configStore=Store{}; configStore.baseTs=4; configStore.titrCal=2;configStore.phCal=3;
- publishKHResult(r); assert(near(configStore.base,1)); assert(near(configStore.cv,.12f));
- // Fresh reference absent: accepted positive observation establishes it even outside old absolute band.
- configStore=Store{}; configStore.base=NAN; publishKHResult(r); assert(near(configStore.base,.56f));
- // Invalid ratio does not establish a reference; it does not suppress accepted cross-val EMA.
- for(float ratio : {0.f,-1.f,NAN,INFINITY}){
-   configStore=Store{}; configStore.titrCal=2; r.granSlopeRatio=ratio;
-   publishKHResult(r); assert(near(configStore.base,1));assert(near(configStore.cv,.12f));
+   assert(near(configStore.kh,8));assert(near(configStore.cv,.12f));
+   assert(near(configStore.base,1));assert(configStore.baseTs==1);
  }
  // Raw, suspect, faulted, or nonfinite observations cannot mutate calibration or control state.
  for(int rejected=0;rejected<5;++rejected){
@@ -90,10 +80,10 @@ with tempfile.TemporaryDirectory(prefix='kh-publish-test-') as directory:
     assert result.returncode==0, result.stderr
     print(result.stdout.strip())
     # Mutations confirm both the old band restriction and missing raw-run guard are detected.
-    mutants=[production.replace('r.granSlopeRatio > 0)', 'r.granSlopeRatio > 0.75f)'),
+    mutants=[production.replace('  storeLastKHResult(r);', '  if (r.granSlopeRatio < .75f) return;\n  storeLastKHResult(r);'),
              production.replace('r.rawRun || ', '')]
     for mutant in mutants:
         assert mutant != production
         result=run(mutant)
         assert result.returncode!=0, 'Regression did not catch deliberate faulty policy'
-    print('Both deliberate policy mutations rejected')
+    print('Both deliberate control-policy mutations rejected')

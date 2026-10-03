@@ -555,3 +555,48 @@ header h1{font-size:var(--t-lg);font-weight:600;letter-spacing:-.02em;white-spac
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .text-secondary{color:var(--text-secondary)}
 .text-tertiary{color:var(--text-tertiary)}
+
+/* Keep complete retained messages visible inside measurement groups. */
+.activity-group{border-bottom:1px solid var(--separator);padding:4px 0 8px}
+.activity-summary{cursor:pointer;padding:8px 0;color:var(--text-primary);font-family:inherit}
+.activity-title{font-weight:600}
+.activity-meta{display:block;color:var(--text-secondary);margin-top:3px;font-weight:400}
+.activity-group .log-entry{flex-wrap:wrap;gap:4px 10px}
+.activity-group .log-text{min-width:0;overflow-wrap:anywhere;white-space:pre-wrap}
+.activity-empty{color:var(--text-secondary);padding:8px 0}
+
+/* Compact UI review: preserve content, improve feedback and keyboard/touch access. */
+[hidden]{display:none!important}
+:root{--text-secondary:#aaaab0;--text-tertiary:#96969e}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+button:disabled,input:disabled,select:disabled{opacity:.5;cursor:not-allowed}
+.connection-status{padding:10px 12px;border-radius:var(--radius-sm);background:var(--orange-dim);color:var(--orange);font-size:var(--t-sm);margin-bottom:var(--s3)}
+.command-status{font-size:var(--t-sm);color:var(--text-secondary);margin-bottom:var(--s2)}
+.command-status:empty{display:none}
+.config-fb{display:block;font-size:var(--t-xs);margin-top:var(--s1);color:var(--green);overflow-wrap:anywhere}
+.config-fb.error{color:#ff9891}
+.text-button{background:none;border:0;color:#69adff;font:inherit;font-size:var(--t-sm);padding:6px 0;text-align:left;min-height:32px}
+#hcl-editor label{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;color:var(--text-secondary);font-size:var(--t-sm)}
+#hcl-editor input{font:inherit;color:var(--text-primary);background:var(--bg-elevated);border:1px solid var(--separator);border-radius:8px;padding:10px;width:100%;font-size:16px}
+#live-banner{width:100%;border:0;text-align:left;color:var(--text-primary);font:inherit}
+#stop-operation{margin-bottom:12px}
+.hc-time,.cfg-hint,.hint{overflow-wrap:anywhere}
+.hc-time{font-size:var(--t-xs);color:var(--text-secondary);margin-top:6px}
+#latest-attempt{margin:12px 0}
+#precision-result,#hw-diag-summary{overflow-x:auto}
+#motor-diag-results,#motor-diag-progress,.status-bar-inline,#last-crash{overflow-wrap:anywhere}
+.config-grid>label,.metric-card,.hero-card,.probe-item{min-width:0}
+.probe-value{overflow-wrap:anywhere}
+#history-status{margin-bottom:8px}
+#history-status:empty{display:none}
+.history-explanation{font-size:var(--t-xs);color:var(--text-secondary);margin-top:8px}
+@media(max-width:560px){.hero{grid-template-columns:1fr}.metric-row{gap:8px}.metric-card{padding:10px}.metric-card .cmd-btn{white-space:normal;min-height:44px}.config-grid{grid-template-columns:1fr}.btn-row{flex-wrap:wrap}.btn-row>*{min-width:0}.hc-value{font-size:40px}}
+@media(pointer:coarse){button,summary,.export-btn{min-height:44px}input,select{font-size:16px}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
+.probe-chart-container,.chart-container,.hc-spark{min-width:0}
+.probe-charts{grid-template-columns:repeat(2,minmax(0,1fr))}
+.probe-chart-container canvas{max-width:100%}
+@media(max-width:560px){.probe-charts{grid-template-columns:minmax(0,1fr)}}
+.lb-fill{display:block}
+
+header h1{white-space:normal;overflow-wrap:anywhere}

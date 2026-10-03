@@ -1,3 +1,7 @@
+#include "retry_selection.h"
+#include <memory>
+#include <new>
+#include "acid_limit.h"
 #include <Arduino.h>
 #include <esp_system.h>
 #include <esp_task_wdt.h>
@@ -7,6 +11,12 @@
 #include "operation_control.h"
 #include <ArduinoOTA.h>
 #include <config.h>
+// A deployable build must retain an authenticated recovery path.
+#ifndef KH_OTA_PASSWORD
+#error "KH_OTA_PASSWORD must be configured: refusing to build firmware with OTA disabled"
+#else
+static_assert(sizeof(KH_OTA_PASSWORD) > 1, "KH_OTA_PASSWORD must not be empty");
+#endif
 #include <pins.h>
 #include <time.h>
 #include <atomic>
@@ -54,6 +64,15 @@ volatile uint32_t heapMin = UINT32_MAX;
 // This prevents long operations from blocking the AsyncTCP task
 static OperationControl operationControl;
 bool isDeviceBusy() { return operationControl.busy(); }
+const char* currentUIOperation() {
+  switch (operationControl.current()) {
+    case 'B': return "ds"; case 'C': return "dt"; case 'k': return "k";
+    case 'R': return "measure_raw"; case 'P': return "precision";
+    case 't': return "t"; case 'S': return "cs"; case 'W': return "cw";
+    case 'H': return "H"; case 'p': return "p";
+    default: return isDeviceBusy() ? "other" : "";
+  }
+}
 bool tryBeginConfigMutation() { return operationControl.tryBegin(); }
 void endConfigMutation() { operationControl.finish(); }
 struct OperationLeaseEnd { ~OperationLeaseEnd() { operationControl.finish(); } };
@@ -85,7 +104,11 @@ std::atomic<bool> isMeasuringKH{false};
 // Measurement phase: 0=idle, 1=wash, 2=titrate, 3=cleanup. Drives the progress UI.
 // The client maps these to weighted slices of the overall progress bar.
 std::atomic<int> currentMeasPhase{0};
-void setMeasPhase(int p) { currentMeasPhase.store(p, std::memory_order_release); }
+void setMeasPhase(int p) {
+  currentMeasPhase.store(p, std::memory_order_release);
+  if (topicMeasuring[0] && mqttManager.isConnected())
+    mqttManager.publish(topicMeasuring, isMeasuringKH ? "ON" : "OFF", true);
+}
 
 
 // Abort flag: set by AsyncTCP task (WebSocket handler), checked by loopTask in measurement loops
@@ -128,7 +151,6 @@ char MQkhValue[50];
 char MQconfidence[50];
 char MQkhSlope[50];
 char MQgranR2[50];
-char MQkhSmooth[50];
 char MQkhDevAlert[50];
 char MQkhDeviation[50];
 
@@ -169,21 +191,19 @@ KHResult measureKH();
 void measureKHWithValidation();
 
 // Publish a finalized KH result to MQTT, config store, and history
-static void publishKHResult(const KHResult& r) {
+static void publishKHResult(const KHResult& r, uint32_t completedAt = 0) {
   if (r.rawRun || r.suspect || r.hardwareFault || !isfinite(r.khValue)) return;
   storeLastKHResult(r);
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.khValue);
     mqttManager.publish(MQkhValue, mqBuf, true); }
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.startPH);
     mqttManager.publish(MQstartpH, mqBuf, true); }
-  { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.confidence);
-    mqttManager.publish(MQconfidence, mqBuf, true); }
   configStore.setLastKH(r.khValue);
   configStore.setLastStartPH(r.startPH);
   updateCachedKH(r.khValue);
   updateCachedLastStartPH(r.startPH);
   lastConfidence = r.confidence;
-  uint32_t ts = (uint32_t)time(nullptr);
+  uint32_t ts = completedAt ? completedAt : (uint32_t)time(nullptr);
   appendHistory("kh", r.khValue, ts);
   appendHistory("ph", r.startPH, ts);
   appendGranHistory(r.granR2, r.hclUsed, r.endpointPH, r.usedGran, r.confidence, r.khGran, r.khEndpoint, r.probeNoiseMv, r.phReversals, configStore.getDropVolumeUL(), configStore.getGranBurstRPM(), r.khCI, ts, r.startPH, getAcidEfficiency(), r.granWinLow, r.granWinHigh, isnan(r.granSlopeRatio) ? 0 : r.granSlopeRatio);
@@ -203,28 +223,10 @@ static void publishKHResult(const KHResult& r) {
     float ema = isnan(prev) ? r.crossValDiff : 0.2f * r.crossValDiff + 0.8f * prev;
     configStore.setCrossValEMA(ema);
   }
-  uint32_t referenceAfter = max(configStore.getTitrationCalTimestamp(), configStore.getCalTimestamp());
-  if (isfinite(r.granSlopeRatio) && r.granSlopeRatio > 0) {
-    if (!isfinite(configStore.getSlopeRatioBase()) || configStore.getSlopeRatioBase() <= 0 ||
-        configStore.getSlopeRatioBaseTs() < referenceAfter) {
-      configStore.setSlopeRatioBase(r.granSlopeRatio);
-      configStore.setSlopeRatioBaseTs(ts);
-    }
-  }
-
   // Quality metrics
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.5f", r.granR2);
     mqttManager.publish(MQgranR2, mqBuf, true); }
   // KH CI no longer published to HA (removed by user preference)
-
-  // Compute and publish EMA-smoothed KH
-  { float alpha = configStore.getKHEMAAlpha();
-    float prev = configStore.getKHEMA();
-    float ema = isnan(prev) ? r.khValue : (alpha * r.khValue + (1.0f - alpha) * prev);
-    configStore.setKHEMA(ema);
-    char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", ema);
-    mqttManager.publish(MQkhSmooth, mqBuf, true);
-  }
 
   // Compute and publish KH trend slope (dKH/day) from configured window
   float slope = computeKHSlope();
@@ -472,30 +474,88 @@ static void recordAttempt(const KHResult& r) {
   } else publishError("Could not save measurement attempt");
 }
 
+// Prediction deviation triggers confirmation, not rejection of an otherwise valid fit.
+static bool usableKH(const KHResult& r) {
+  if (!isfinite(r.khValue) || r.hardwareFault) return false;
+  KHPrediction noPrediction = {};
+  noPrediction.predicted = NAN;
+  char reason[128] = "";
+  return !isSuspect(r, noPrediction, reason, sizeof(reason));
+}
+
 static void runSingleKH(bool raw) {
+  ActivityScope activity(measurementActivity);
+  publishMessage(raw ? "Raw KH measurement started" : "KH measurement started");
   uint32_t recentTs[30]; float recent[30];
   int count = getRecentKHValuesWithTime(recentTs, recent, KH_OUTLIER_HISTORY_COUNT);
-  KHPrediction pred = predictKH(recentTs, recent, count, (uint32_t)time(nullptr));
+  const KHPrediction pred = predictKH(recentTs, recent, count, (uint32_t)time(nullptr));
   rawMeasurementActive = raw;
-  KHResult r = measureKH();
+  KHResult first = measureKH();
+  const uint32_t firstCompleted = (uint32_t)time(nullptr);
   rawMeasurementActive = false;
-  r.rawRun = raw;
-  r.hardwareFault = r.hardwareFault || hasMotorFault();
+  first.rawRun = raw;
+  first.hardwareFault = first.hardwareFault || hasMotorFault();
   char reason[128] = "";
-  r.suspect = !isfinite(r.khValue) || r.hardwareFault || isSuspect(r, pred, reason, sizeof(reason));
-  recordAttempt(r); // every attempt stays paired with its own curve and program
-  if (r.suspect) {
-    if (reason[0]) publishError(reason);
-    publishMessage("Measurement flagged; raw result retained, control value unchanged");
-  } else if (!raw) {
-    publishKHResult(r);
+  first.suspect = !isfinite(first.khValue) || first.hardwareFault || isSuspect(first, pred, reason, sizeof(reason));
+  recordAttempt(first);
+  if (raw || first.hardwareFault || isAbortRequested()) {
+    broadcastState();
+    return;
   }
-  if (!raw && isfinite(r.khValue) && !r.hardwareFault) publishDeviationAlert(r, pred);
-  if (raw) publishMessage("Raw measurement complete; normal KH output unchanged");
+  if (!first.suspect) {
+    publishKHResult(first, firstCompleted);
+    publishDeviationAlert(first, pred);
+    return;
+  }
+  if (!isfinite(first.khValue)) {
+    publishMessage("Failed measurement retained; no automatic retry");
+    return;
+  }
+
+  // Preserve the first observation's curve and replay program before retry overwrites RAM.
+  std::unique_ptr<TitrationPoint[]> points(new(std::nothrow) TitrationPoint[MAX_TITRATION_POINTS]);
+  std::unique_ptr<TitrationStep[]> program(new(std::nothrow) TitrationStep[MAX_PROGRAM_STEPS]);
+  if (!points || !program) {
+    publishError("Insufficient memory for safe retry; first attempt retained");
+    if (usableKH(first)) { first.suspect = false; publishKHResult(first, firstCompleted); publishDeviationAlert(first, pred); }
+    return;
+  }
+  const int pointCount = copyAnalysisPoints(points.get(), MAX_TITRATION_POINTS);
+  const int programLen = g_titrProgramLen;
+  const bool programTrunc = g_titrProgramTrunc;
+  if (programLen > 0) memcpy(program.get(), g_titrProgram, programLen * sizeof(TitrationStep));
+  publishMessage("Unexpected KH; remeasuring once to compare with expected KH");
+  KHResult second = measureKH();
+  const uint32_t secondCompleted = (uint32_t)time(nullptr);
+  second.rawRun = false;
+  second.hardwareFault = second.hardwareFault || hasMotorFault();
+  second.suspect = !isfinite(second.khValue) || second.hardwareFault || isSuspect(second, pred, reason, sizeof(reason));
+  recordAttempt(second);
+  if (second.hardwareFault || isAbortRequested()) {
+    publishError("Retry stopped; attempts retained, no result published");
+    return;
+  }
+  int selected = closestKH(pred.predicted, first.khValue, usableKH(first), second.khValue, usableKH(second));
+  if (selected < 0) {
+    publishError("Neither attempt passed measurement quality checks; both retained");
+    return;
+  }
+  KHResult accepted = selected == 0 ? first : second;
+  if (selected == 0) {
+    storeAnalysisPoints(points.get(), pointCount);
+    if (programLen > 0) memcpy(g_titrProgram, program.get(), programLen * sizeof(TitrationStep));
+    g_titrProgramLen = programLen;
+    g_titrProgramTrunc = programTrunc;
+  }
+  accepted.suspect = false; // Original flags remain in attempts.csv.
+  publishKHResult(accepted, selected == 0 ? firstCompleted : secondCompleted);
+  publishDeviationAlert(accepted, pred);
+  char message[128];
+  snprintf(message, sizeof(message), "Selected attempt %d: %.3f dKH (expected %.3f); both attempts retained", selected+1, accepted.khValue, pred.predicted);
+  publishMessage(message);
   broadcastState();
 }
 
-// A tank prediction flags observations; it must never select or replace them.
 void measureKHWithValidation() { runSingleKH(false); }
 
 // Precision Test: run N consecutive full measurement cycles, report SD
@@ -517,16 +577,17 @@ static void measureKHPrecisionTest() {
       publishMessage("Precision test aborted");
       return;
     }
+    ActivityScope activity(measurementActivity);
     snprintf(buf, sizeof(buf), "Precision test %d/%d starting...", i + 1, PRECISION_TEST_COUNT);
     publishMessage(buf);
     broadcastProgress((i * 100) / PRECISION_TEST_COUNT);
 
-    rawMeasurementActive = true;
+    rawMeasurementActive = false;
     KHResult r = measureKH();
     rawMeasurementActive = false;
-    r.rawRun = true;
+    r.rawRun = false;
     r.hardwareFault = r.hardwareFault || hasMotorFault();
-    r.suspect = !isfinite(r.khValue) || r.hardwareFault;
+    r.suspect = !usableKH(r);
     recordAttempt(r);
     if (r.hardwareFault || isAbortRequested()) return;
     if (!isfinite(r.khValue)) {
@@ -535,7 +596,15 @@ static void measureKHPrecisionTest() {
       return;
     }
 
-    // Raw experiments must not update the aquarium control value.
+    // Every usable precision observation is also a normal history/HA result.
+    // Keep all finite readings in the precision statistics, without cherry-picking.
+    if (!r.suspect) {
+      uint32_t timestamps[30]; float values[30];
+      int n = getRecentKHValuesWithTime(timestamps, values, KH_OUTLIER_HISTORY_COUNT);
+      KHPrediction pred = predictKH(timestamps, values, n, (uint32_t)time(nullptr));
+      publishKHResult(r);
+      publishDeviationAlert(r, pred);
+    }
     resultHours[validCount] = (millis() - testStart) / 3600000.0f;
     results[validCount++] = r.khValue;
 
@@ -694,7 +763,7 @@ void processPendingCommand() {
           pH = mean;  // update global pH for UI display
           char phBuf[16];
           snprintf(phBuf, sizeof(phBuf), "%.2f", mean);
-          mqttManager.publish(MQmespH, phBuf, true);
+          mqttManager.publish(MQstartpH, phBuf, true);
           char msgBuf[96];
           snprintf(msgBuf, sizeof(msgBuf),
             "pH: %.2f (min: %.2f, max: %.2f, SD: %.3f, n=%d)",
@@ -710,7 +779,7 @@ void processPendingCommand() {
         } else {
           char phBuf[16];
           snprintf(phBuf, sizeof(phBuf), "%.2f", pH);
-          mqttManager.publish(MQmespH, phBuf, true);
+          mqttManager.publish(MQstartpH, phBuf, true);
           snprintf(phBuf, sizeof(phBuf), "pH: %.2f", pH);
           publishMessage(phBuf);
         }
@@ -925,7 +994,7 @@ void publishError(const char* errorMessage) {
 }
 
 void publishMessage(const char* message) {
-  mqttManager.publish(MQmsg, message);
+  // Routine progress remains in the device UI; no HA message stream.
   broadcastMessage(message);
 }
 
@@ -1338,7 +1407,7 @@ KHResult measureKH() {
     return result;
   }
 
-  if (configStore.getHClVolume() < configStore.getMaxAcidML() + 6.0f) {
+  if (!isfinite(configStore.getMaxAcidML()) || configStore.getHClVolume() < configStore.getMaxAcidML() + 6.0f) {
     publishError("Insufficient tracked acid supply for a full measurement");
     isMeasuringKH = false; setMeasPhase(0);
     return result;
@@ -1485,7 +1554,7 @@ KHResult measureKH() {
 
   if (errorflag == 0) {
     startPH = pH;
-    if (!rawMeasurementActive) configStore.setLastStartPH(startPH);
+    if (!rawMeasurementActive) { configStore.setLastStartPH(startPH); updateCachedLastStartPH(startPH); recordSamplePHTimestamp(); }
     broadcastState();
     mqttManager.loop();
 
@@ -1512,7 +1581,7 @@ KHResult measureKH() {
 
     // Compute unit limits from mL config using current calibration
     float maxAcidML = configStore.getMaxAcidML();
-    int maxUnits = min((int)(maxAcidML * calU / titV), MAX_TITRATION_UNITS);
+    int maxUnits = (int)fminf(floorf(maxAcidML * calU / titV), MAX_TITRATION_UNITS);
     float fastStepML = configStore.getFastStepUL() / 1000.0f;
     int fastBatchMax = max(20, (int)round(fastStepML * calU / titV));
     int fastBatchMin = max(2, fastBatchMax / 10);
@@ -1542,7 +1611,7 @@ KHResult measureKH() {
     static const float DATA_STORE_PH = 5.0f;
 
     while (pH > fastPH && units < maxUnits && errorflag == 0) {
-      int batch = computeFastBatch(pH, fastPH, fastBatchMax, fastBatchMin);
+      int batch = boundedAcidStep(computeFastBatch(pH, fastPH, fastBatchMax, fastBatchMin), units, maxUnits);
       if (!titrate(batch, fastRPM)) {
         errorMessage = "Error: titration pump timeout in fast phase";
         errorflag = 1;
@@ -1646,7 +1715,7 @@ KHResult measureKH() {
         // Medium zone (pH above Gran region): large steps, rough tracking only
         // No stabilization needed — we just need to detect when to enter Gran zone
         curPhase = 1;
-        stepVol = cachedMediumStepVol;
+        stepVol = boundedAcidStep(cachedMediumStepVol, units, maxUnits);
         if (!titrate(stepVol, fastRPM)) {
           errorMessage = "Error: titration pump timeout in precise phase";
           errorflag = 1;
@@ -1666,7 +1735,7 @@ KHResult measureKH() {
       } else {
         // Gran zone (pH below GRAN_REGION_PH): smaller steps, stabilization, accurate readings
         curPhase = 2;
-        stepVol = cachedGranStepVol;
+        stepVol = boundedAcidStep(cachedGranStepVol, units, maxUnits);
         if (!titrate(stepVol, cachedGranRPM, false, cachedGranAccel)) {
           errorMessage = "Error: titration pump timeout in Gran zone";
           errorflag = 1;
@@ -1715,8 +1784,7 @@ KHResult measureKH() {
         granStepCount++;
       }
 
-      { char phBuf[16]; snprintf(phBuf, sizeof(phBuf), "%.2f", pH);
-        mqttManager.publish(MQmespH, phBuf); }
+
       broadcastTitrationPH(pH, units);
       broadcastProgress(titrateProgressPct(pH));
       measurementYield();
@@ -1740,7 +1808,7 @@ KHResult measureKH() {
       }
       // Acid cap reached — only an error if the endpoint was NOT reached on
       // this very step (otherwise the titration completed legitimately)
-      if (units >= maxUnits - stepVol && !isnan(pH) && pH > stopPH) {
+      if (units >= maxUnits && !isnan(pH) && pH > stopPH) {
         errorMessage = "Error: reached acid max!";
         errorflag = 1;
       }
@@ -1884,13 +1952,6 @@ KHResult measureKH() {
           float hclUsed = (exactUnits / calUnits) * titVol;
           float khValue = (hclUsed / samVol) * 2800.0f * hclMol * corrF;
 
-          // Dimensionless relative diagnostic. Do not infer a unique cause or
-          // adjust KH/calibration from this quantity alone.
-          if (usedGran && hclMol > 0) {
-            float kSlope = titVol / calUnits;
-            result.granSlopeRatio = (granSlope / kSlope) / hclMol;
-          }
-
           // Conditional 95% regression interval: selected fit and retained points.
           // Does not include adaptive window/outlier selection or total device uncertainty.
           float khCI = NAN;
@@ -1964,7 +2025,12 @@ KHResult measureKH() {
           }
 
           // Populate result struct — publishing deferred to measureKHWithValidation()
-          result.khValue = khValue;
+          if (!khWithinMeasurementRange(khValue)) {
+            errorMessage = "KH outside supported measurement range (maximum 12 dKH)";
+            errorflag = 1;
+            publishError(errorMessage);
+          }
+          result.khValue = errorflag == 0 ? khValue : NAN;
           result.khGran = khGran;
           result.khEndpoint = khEp;
           result.startPH = startPH;
@@ -2196,7 +2262,6 @@ void setup() {
   snprintf(MQconfidence, sizeof(MQconfidence), "%s/confidence", deviceName);
   snprintf(MQkhSlope, sizeof(MQkhSlope), "%s/kh_slope", deviceName);
   snprintf(MQgranR2, sizeof(MQgranR2), "%s/gran_r2", deviceName);
-  snprintf(MQkhSmooth, sizeof(MQkhSmooth), "%s/kh_smooth", deviceName);
   snprintf(MQkhDevAlert, sizeof(MQkhDevAlert), "%s/kh_deviation_alert", deviceName);
   snprintf(MQkhDeviation, sizeof(MQkhDeviation), "%s/kh_deviation", deviceName);
 
@@ -2343,7 +2408,7 @@ void setup() {
     OperationLeaseEnd release;
     abortRequested = false; // New accepted scheduled operation; prior cancellation was observed.
     setLoopHint("sched:measure");
-    mqttManager.publish(MQmsg, "Scheduled measurement starting");
+    publishMessage("Scheduled measurement starting");
     measureKHWithValidation();
   });
 
@@ -2419,6 +2484,8 @@ void loop() {
   if (mqttManager.isConnected() && !discoveryPublished) {
     publishAllDiscovery();
     publishAllConfigStates();
+    mqttManager.publish(topicMeasuring, isMeasuringKH ? "ON" : "OFF", true);
+    mqttManager.publish(topicNextMeas, scheduler.getNextMeasurementTime().c_str(), true);
 
     // Re-publish last measurement values so HA has them immediately
     float lastKH = configStore.getLastKH();
@@ -2427,11 +2494,6 @@ void loop() {
       mqttManager.publish(MQkhValue, mqBuf, true); }
     if (lastSPH > 0) { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", lastSPH);
       mqttManager.publish(MQstartpH, mqBuf, true); }
-    { float ema = configStore.getKHEMA();
-      if (!isnan(ema)) { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", ema);
-        mqttManager.publish(MQkhSmooth, mqBuf, true); }
-    }
-
     // New entity states (measuring, next_measurement) published in first diagnostics cycle
 
     discoveryPublished = true;
@@ -2492,6 +2554,16 @@ void loop() {
     } else {
       heapCriticalSince = 0;
     }
+  }
+
+  // Refresh schedule changes promptly without publishing unchanged values.
+  static unsigned long lastScheduleCheck = 0;
+  static String lastPublishedNext;
+  if (topicNextMeas[0] && mqttManager.isConnected() && millis() - lastScheduleCheck >= 1000) {
+    lastScheduleCheck = millis();
+    String next = scheduler.getNextMeasurementTime();
+    if (next != lastPublishedNext && mqttManager.publish(topicNextMeas, next.c_str(), true))
+      lastPublishedNext = next;
   }
 
   // Publish diagnostics + new entity states every 60s

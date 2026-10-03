@@ -57,7 +57,7 @@ public:
   void setFillBurstCount(int n);
   int getFillPulseCount();       // Fill phase-2 flush pulse count (×FILL_PULSE_UL, default FILL_PULSE_COUNT)
   void setFillPulseCount(int n);
-  float getMaxAcidML();           // Max acid volume per measurement in mL (default 16.0)
+  float getMaxAcidML();           // Calculated acid budget for 12 dKH plus endpoint completion (mL)
   void setMaxAcidML(float ml);
   int getFastStepUL();             // Fast phase max step volume in µL (default 330, range 50-2000)
   void setFastStepUL(int ul);

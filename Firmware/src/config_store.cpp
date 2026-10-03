@@ -1,4 +1,5 @@
 #include "config_store.h"
+#include "acid_limit.h"
 #include "storage_policy.h"
 #include <config.h>
 #include <EEPROM.h>
@@ -145,7 +146,11 @@ int ConfigStore::getFillPulseCount()             { return (int)clampu32(prefs.ge
 void ConfigStore::setFillPulseCount(int n)       { prefs.putUInt("fill_pls_n", clampu32((uint32_t)n, 0, 20)); }
 
 // Max acid volume per measurement (mL)
-float ConfigStore::getMaxAcidML()                { return clampf(prefs.getFloat("max_acid_ml", 16.0f), 5.0f, 100.0f); }
+float ConfigStore::getMaxAcidML() {
+  return acidLimitML(getSampleCalRevolutions() / getSampleCalRevsPerML(),
+                     getHClMolarity(), getCorrectionFactor(), getDropVolumeUL(),
+                     getEndpointMethod() == 0);
+}
 void ConfigStore::setMaxAcidML(float ml)         { prefs.putFloat("max_acid_ml", clampf(ml, 5.0f, 100.0f)); }
 
 // Fast phase max step volume (µL)

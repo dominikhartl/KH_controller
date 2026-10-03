@@ -3,6 +3,8 @@
 
 #include <ESPAsyncWebServer.h>
 #include <atomic>
+#include "activity_context.h"
+extern ActivityContext measurementActivity;
 
 struct GranWindowResult;
 
@@ -42,6 +44,7 @@ struct KHResult {
 void storeLastKHResult(const KHResult& r);
 struct TitrationPoint;
 void storeAnalysisPoints(const TitrationPoint* points, int count);
+int copyAnalysisPoints(TitrationPoint* points, int capacity);
 
 // Titration step program (for calibration replay): persist the last successful
 // measurement's program, and load it back. loadTitrationProgram returns 0 if no
@@ -61,6 +64,7 @@ void safeTextAll(const char* msg);
 void initBroadcastCache();           // Populate RAM caches from NVS (call once in setup)
 void updateCachedKH(float kh);
 void updateCachedLastStartPH(float sph);
+void recordSamplePHTimestamp();
 void updateCachedHClVol(float vol);
 void handlePendingWSClient();  // Process deferred WS connect + config change broadcasts (Core 1 only)
 void broadcastTitrationPH(float ph, int units);

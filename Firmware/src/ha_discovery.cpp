@@ -245,17 +245,32 @@ void publishAllDiscovery() {
   char messageTopic[50];
   snprintf(messageTopic, sizeof(messageTopic), "%s/message", deviceName);
 
+  // Retire old HA entities; local calibration/history remain untouched.
+  const char* retiredEntities[] = {"sensor/khv3_confidence","sensor/khv3_mes_ph","sensor/khv3_probe_asym","number/khv3_tit_vol","sensor/khv3_sam_vol","number/khv3_corr_f","number/khv3_hcl_mol","number/khv3_cal_drops","number/khv3_fast_ph","number/khv3_min_start_ph","number/khv3_stab_timeout","number/khv3_meas_temp","select/khv3_ep_method","button/khv3_btn_sample","button/khv3_btn_titration","button/khv3_btn_fill","button/khv3_btn_cal4","button/khv3_btn_cal7","button/khv3_btn_cal10","button/khv3_btn_clean","sensor/message","text/sched_0","text/sched_1","text/sched_2","text/sched_3","text/sched_4","text/sched_5","text/sched_6","text/sched_7"};
+  for (const char* entry : retiredEntities) {
+    String path(entry); int slash=path.indexOf('/');
+    String topic="homeassistant/"+path.substring(0,slash)+"/"+deviceIdLower+"/"+path.substring(slash+1)+"/config";
+    mqttManager.publish(topic.c_str(), "", true);
+    mqttPacedDelay(30);
+  }
+  const char* retiredStates[] = {"confidence","mes_pH","message","config/sample_vol","config/titration_vol","config/correction_factor","config/hcl_molarity","config/cal_drops","config/fast_ph","config/endpoint_method","config/min_start_ph","config/stab_timeout","config/meas_temp","config/sched_0","config/sched_1","config/sched_2","config/sched_3","config/sched_4","config/sched_5","config/sched_6","config/sched_7"};
+  for (const char* suffix : retiredStates) {
+    String topic=String(deviceName)+"/"+suffix;
+    mqttManager.publish(topic.c_str(), "", true);
+    if (String(suffix).startsWith("config/")) mqttManager.publish((topic+"/set").c_str(), "", true);
+    mqttPacedDelay(30);
+  }
+
   // Sensors
   publishSensorDiscovery("khv3_kh", "KH", khValueTopic, "dKH", nullptr, nullptr, nullptr);
-  { char smoothTopic[50];
-    snprintf(smoothTopic, sizeof(smoothTopic), "%s/kh_smooth", deviceName);
-    publishSensorDiscovery("khv3_kh_smooth", "KH Smoothed", smoothTopic, "dKH", nullptr, nullptr, nullptr);
+  // Retire the former smoothed entity and its retained state on reconnect.
+  { char topic[128];
+    snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/khv3_kh_smooth/config", deviceIdLower);
+    mqttManager.publish(topic, "", true);
+    snprintf(topic, sizeof(topic), "%s/kh_smooth", deviceName);
+    mqttManager.publish(topic, "", true);
   }
-  publishSensorDiscovery("khv3_ph", "pH", startPhTopic, "pH", nullptr, nullptr, nullptr);
-  { char confTopic[50];
-    snprintf(confTopic, sizeof(confTopic), "%s/confidence", deviceName);
-    publishSensorDiscovery("khv3_confidence", "Measurement Confidence", confTopic, nullptr, nullptr, nullptr, "diagnostic");
-  }
+  publishSensorDiscovery("khv3_ph", "Sample pH", startPhTopic, "pH", nullptr, nullptr, nullptr);
   { char slopeTopic[50];
     snprintf(slopeTopic, sizeof(slopeTopic), "%s/kh_slope", deviceName);
     publishSensorDiscovery("khv3_kh_slope", "KH Trend", slopeTopic, "dKH/day", nullptr, nullptr, nullptr);
@@ -269,21 +284,22 @@ void publishAllDiscovery() {
     publishSensorDiscovery("khv3_gran_r2", "Gran R\u00b2", t, nullptr, nullptr, nullptr, "diagnostic"); }
   // KH CI sensor removed — user preference
 
-  publishSensorDiscovery("khv3_mes_ph", "Measured pH", mesPhTopic, "pH", nullptr, nullptr, nullptr);
+
   publishSensorDiscovery("khv3_rssi", "WiFi Signal", topicDiagnostics, "dBm", "signal_strength",
                           "{{ value_json.rssi }}", "diagnostic");
   publishSensorDiscovery("khv3_uptime", "Uptime", topicDiagnostics, "s", "duration",
                           "{{ value_json.uptime }}", "diagnostic");
 
   // Probe health sensors
-  publishSensorDiscovery("khv3_probe_asym", "Probe Asymmetry", topicDiagnostics, "%", nullptr,
-                          "{{ value_json.probe_asymmetry }}", "diagnostic");
+
   publishSensorDiscovery("khv3_cal_age", "Calibration Age", topicDiagnostics, "d", nullptr,
                           "{{ value_json.cal_age }}", "diagnostic");
   // Sample/Titration Pump Cal Age sensors removed — user preference
   publishSensorDiscovery("khv3_water_temp", "Water Temperature", topicDiagnostics, "°C", "temperature",
                           "{{ value_json.water_temp }}", nullptr);
 
+  publishSensorDiscovery("khv3_temperature_source", "Temperature source", topicDiagnostics,
+                          nullptr, nullptr, "{{ value_json.temperature_source }}", "diagnostic", nullptr);
   // Probe health text sensor (no unit, no state_class)
   {
     char uid[64];
@@ -318,22 +334,6 @@ void publishAllDiscovery() {
     snprintf(dt, sizeof(dt), "homeassistant/sensor/%s/error/config", deviceIdLower);
     publishDiscoveryPayload(dt, doc);
   }
-  {
-    char uid[64];
-    snprintf(uid, sizeof(uid), "%s_message", deviceIdLower);
-    JsonDocument doc;
-    doc["name"] = "Last Message";
-    doc["stat_t"] = messageTopic;
-    doc["uniq_id"] = uid;
-    doc["avty_t"] = availability_topic;
-    doc["ent_cat"] = "diagnostic";
-    JsonObject root = doc.as<JsonObject>();
-    addDeviceBlock(root);
-    char dt[128];
-    snprintf(dt, sizeof(dt), "homeassistant/sensor/%s/message/config", deviceIdLower);
-    publishDiscoveryPayload(dt, doc);
-  }
-
   // Binary sensor - connectivity
   {
     char uid[64];
@@ -377,57 +377,19 @@ void publishAllDiscovery() {
   // Stale entity cleanup removed — all old entities already purged from HA
 
   // Number inputs
-  publishNumberDiscovery("khv3_tit_vol", "Titration Volume",
-                          topicCfgTitVol, topicCfgTitVolSet, 0.1, 50.0, 0.1, "mL");
+
   // Sample volume is read-only — computed from pump calibration (revs / revsPerML)
-  publishSensorDiscovery("khv3_sam_vol", "Sample Volume",
-                          topicCfgSamVol, "mL", nullptr, nullptr, "config", nullptr);
-  publishNumberDiscovery("khv3_corr_f", "Correction Factor",
-                          topicCfgCorrF, topicCfgCorrFSet, 0.5, 2.0, 0.01, nullptr);
-  publishNumberDiscovery("khv3_hcl_mol", "HCl Molarity",
-                          topicCfgHclMol, topicCfgHclMolSet, 0.001, 1.0, 0.001, "mol/L");
-  publishNumberDiscovery("khv3_hcl_vol", "HCl Volume",
+
+
+
+  publishNumberDiscovery("khv3_hcl_vol", "Acid remaining",
                           topicCfgHclVol, topicCfgHclVolSet, 0, 5000, 1, "mL");
-  publishNumberDiscovery("khv3_cal_drops", "Titration Cal Revolutions",
-                          topicCfgCalDrops, topicCfgCalDropsSet, 10, 200, 1, "rev");
-  publishNumberDiscovery("khv3_fast_ph", "Fast Phase pH",
-                          topicCfgFastPH, topicCfgFastPHSet, 4.5, 7.0, 0.1, "pH");
-  publishNumberDiscovery("khv3_min_start_ph", "Min Start pH",
-                          topicCfgMinStartPH, topicCfgMinStartPHSet, 6.0, 9.0, 0.1, "pH");
-  publishNumberDiscovery("khv3_stab_timeout", "Stabilization Timeout",
-                          topicCfgStabTimeout, topicCfgStabTimeoutSet, 500, 5000, 100, "ms");
-  publishNumberDiscovery("khv3_meas_temp", "Measurement Temperature",
-                          topicCfgMeasTemp, topicCfgMeasTempSet, 0.0, 40.0, 0.5, "°C");
 
-  {
-    const char* epOpts[] = {"Gran", "Fixed"};
-    publishSelectDiscovery("khv3_ep_method", "Endpoint Method",
-                            topicCfgEpMethod, topicCfgEpMethodSet,
-                            epOpts, 2);
-  }
 
-  // Schedule text inputs (HH:MM format)
-  for (int i = 0; i < 8; i++) {
-    char id[20], name[30], uid[64];
-    snprintf(id, sizeof(id), "sched_%d", i);
-    snprintf(uid, sizeof(uid), "%s_sched_%d", deviceIdLower, i);
-    snprintf(name, sizeof(name), "Schedule %d", i + 1);
 
-    JsonDocument doc;
-    doc["name"] = name;
-    doc["stat_t"] = topicCfgSched[i];
-    doc["cmd_t"] = topicCfgSchedSet[i];
-    doc["uniq_id"] = uid;
-    doc["avty_t"] = availability_topic;
-    doc["pattern"] = "^([01]?[0-9]|2[0-3]):[0-5][0-9]$";
-    doc["ent_cat"] = "config";
-    JsonObject root = doc.as<JsonObject>();
-    addDeviceBlock(root);
 
-    char discTopic[128];
-    snprintf(discTopic, sizeof(discTopic), "homeassistant/text/%s/%s/config", deviceIdLower, id);
-    publishDiscoveryPayload(discTopic, doc);
-  }
+
+
 
   // Schedule mode select
   {
@@ -467,16 +429,16 @@ void publishAllDiscovery() {
   // Buttons
   publishButtonDiscovery("khv3_btn_kh", "Measure KH", cmdTopic, "k", nullptr);
   publishButtonDiscovery("khv3_btn_ph", "Measure pH", cmdTopic, "p", nullptr);
-  publishButtonDiscovery("khv3_btn_sample", "Wash Sample", cmdTopic, "s", "diagnostic");
-  publishButtonDiscovery("khv3_btn_titration", "Calibrate Titration Pump", cmdTopic, "t", "config");
-  publishButtonDiscovery("khv3_btn_fill", "Fill HCl", cmdTopic, "f", nullptr);
+
+
+
   // "Measure Voltage" removed — debug-only function not in web UI
-  publishButtonDiscovery("khv3_btn_cal4", "Calibrate pH 4", cmdTopic, "4", "config");
-  publishButtonDiscovery("khv3_btn_cal7", "Calibrate pH 7", cmdTopic, "7", "config");
-  publishButtonDiscovery("khv3_btn_cal10", "Calibrate pH 10", cmdTopic, "10", "config");
-  publishButtonDiscovery("khv3_btn_restart", "Restart", cmdTopic, "o", nullptr);
+
+
+
+  publishButtonDiscovery("khv3_btn_restart", "Restart", cmdTopic, "o", "diagnostic");
   publishButtonDiscovery("khv3_btn_abort", "Abort Measurement", cmdTopic, "abort", nullptr);
-  publishButtonDiscovery("khv3_btn_clean", "Clean Tube", cmdTopic, "cw", "diagnostic");
+
 
   // Measuring binary sensor — shows if a KH measurement is in progress
   {
@@ -518,47 +480,14 @@ void publishAllDiscovery() {
                  deviceName, mqttManager.isConnected() ? "connected" : "DISCONNECTED");
 
   // Subscribe to config set topics
-  mqttManager.subscribe(topicCfgTitVolSet);
-  mqttManager.subscribe(topicCfgCorrFSet);
-  mqttManager.subscribe(topicCfgHclMolSet);
   mqttManager.subscribe(topicCfgHclVolSet);
-  mqttManager.subscribe(topicCfgCalDropsSet);
-  mqttManager.subscribe(topicCfgFastPHSet);
-  mqttManager.subscribe(topicCfgEpMethodSet);
-  mqttManager.subscribe(topicCfgMinStartPHSet);
-  mqttManager.subscribe(topicCfgStabTimeoutSet);
-  mqttManager.subscribe(topicCfgMeasTempSet);
-  for (int i = 0; i < 8; i++) {
-    mqttManager.subscribe(topicCfgSchedSet[i]);
-  }
   mqttManager.subscribe(topicCfgSchedModeSet);
   mqttManager.subscribe(topicCfgIntervalHoursSet);
   mqttManager.subscribe(topicCfgAnchorTimeSet);
 }
 
 void publishAllConfigStates() {
-  mqttManager.publish(topicCfgTitVol, String(configStore.getTitrationVolume(), 1).c_str(), true);
-  { float rpm = configStore.getSampleCalRevsPerML();
-    float samVol = (rpm > 0) ? (float)configStore.getSampleCalRevolutions() / rpm : 0;
-    mqttManager.publish(topicCfgSamVol, String(samVol, 1).c_str(), true);
-  }
-  mqttManager.publish(topicCfgCorrF, String(configStore.getCorrectionFactor(), 2).c_str(), true);
-  mqttManager.publish(topicCfgHclMol, String(configStore.getHClMolarity(), 3).c_str(), true);
   mqttManager.publish(topicCfgHclVol, String(configStore.getHClVolume(), 0).c_str(), true);
-  mqttManager.publish(topicCfgCalDrops, String(configStore.getCalUnits() / 100).c_str(), true);
-  mqttManager.publish(topicCfgFastPH, String(configStore.getFastTitrationPH(), 1).c_str(), true);
-  mqttManager.publish(topicCfgEpMethod,
-                      (configStore.getEndpointMethod() == 1) ? "Fixed" : "Gran", true);
-  mqttManager.publish(topicCfgMinStartPH, String(configStore.getMinStartPH(), 1).c_str(), true);
-  mqttManager.publish(topicCfgStabTimeout, String(configStore.getStabilizationTimeout()).c_str(), true);
-  mqttManager.publish(topicCfgMeasTemp, String(configStore.getMeasTempC(), 1).c_str(), true);
-
-  for (int i = 0; i < 8; i++) {
-    char timeBuf[6];
-    minsToTimeStr(configStore.getScheduleTime(i), timeBuf, sizeof(timeBuf));
-    mqttManager.publish(topicCfgSched[i], timeBuf, true);
-  }
-
   // Schedule mode
   {
     uint8_t m = configStore.getScheduleMode();
@@ -578,16 +507,10 @@ void publishDiagnostics() {
   JsonDocument doc;
   doc["rssi"] = wifiManager.getRSSI();
   doc["uptime"] = millis() / 1000;
-  doc["heap"] = ESP.getFreeHeap();
-  extern uint32_t heapMin;
-  doc["heap_min"] = heapMin;
-
-  // Probe health metrics
-  float asym = getProbeAsymmetry();
-  doc["probe_asymmetry"] = isnan(asym) ? 0 : asym;
   doc["probe_health"] = getProbeHealth();
 
   doc["water_temp"] = getWaterTemperatureC();
+  doc["temperature_source"] = hasTemperatureSensor() ? "sensor" : "manual fallback";
 
   // Calibration age in days
   uint32_t calTs = configStore.getCalTimestamp();
@@ -603,50 +526,20 @@ void publishDiagnostics() {
   char buf[640];
   serializeJson(doc, buf, sizeof(buf));
   mqttManager.publish(topicDiagnostics, buf, true);
+  mqttManager.publish(topicCfgHclVol, String(configStore.getHClVolume(), 0).c_str(), true);
 }
 
 void handleConfigSet(const char* topic, const char* payload) {
+  if (strcmp(topic, topicCfgHclVolSet) && strcmp(topic, topicCfgSchedModeSet) &&
+      strcmp(topic, topicCfgIntervalHoursSet) && strcmp(topic, topicCfgAnchorTimeSet)) return;
   ConfigMutationGuard mutationGuard;
   if (!mutationGuard) return;
   float val = atof(payload);
   if (!isfinite(val)) return;
 
-  if (strcmp(topic, topicCfgTitVolSet) == 0) {
-    if (val < 1 || val > 100) return;
-    if (configStore.getPendingTitrationCalUnits() > 0) {
-      if (!configStore.savePendingTitrationCalibration(val)) return;
-      configStore.setTitrationCalTimestamp((uint32_t)time(nullptr));
-      configStore.setSlopeRatioBase(NAN);
-    } else configStore.setTitrationVolume(val);
-    mqttManager.publish(topicCfgTitVol, String(val, 1).c_str(), true);
-  } else if (strcmp(topic, topicCfgCorrFSet) == 0) {
-    configStore.setCorrectionFactor(val);
-    mqttManager.publish(topicCfgCorrF, String(val, 2).c_str(), true);
-  } else if (strcmp(topic, topicCfgHclMolSet) == 0) {
-    configStore.setHClMolarity(val);
-    mqttManager.publish(topicCfgHclMol, String(val, 3).c_str(), true);
-  } else if (strcmp(topic, topicCfgHclVolSet) == 0) {
+  if (strcmp(topic, topicCfgHclVolSet) == 0) {
     configStore.setHClVolume(val);
-    mqttManager.publish(topicCfgHclVol, String(val, 0).c_str(), true);
-  } else if (strcmp(topic, topicCfgCalDropsSet) == 0) {
-    return; // Active replay units cannot be edited separately from volume.
-  } else if (strcmp(topic, topicCfgFastPHSet) == 0) {
-    configStore.setFastTitrationPH(val);
-    mqttManager.publish(topicCfgFastPH, String(val, 1).c_str(), true);
-  } else if (strcmp(topic, topicCfgEpMethodSet) == 0) {
-    uint8_t method = (strcmp(payload, "Fixed") == 0) ? 1 : 0;
-    configStore.setEndpointMethod(method);
-    mqttManager.publish(topicCfgEpMethod, (method == 1) ? "Fixed" : "Gran", true);
-  } else if (strcmp(topic, topicCfgMinStartPHSet) == 0) {
-    configStore.setMinStartPH(val);
-    mqttManager.publish(topicCfgMinStartPH, String(val, 1).c_str(), true);
-  } else if (strcmp(topic, topicCfgStabTimeoutSet) == 0) {
-    configStore.setStabilizationTimeout((int)val);
-    setStabilizationTimeoutMs(configStore.getStabilizationTimeout());
-    mqttManager.publish(topicCfgStabTimeout, String(configStore.getStabilizationTimeout()).c_str(), true);
-  } else if (strcmp(topic, topicCfgMeasTempSet) == 0) {
-    configStore.setMeasTempC(val);
-    mqttManager.publish(topicCfgMeasTemp, String(val, 1).c_str(), true);
+    mqttManager.publish(topicCfgHclVol, String(configStore.getHClVolume(), 0).c_str(), true);
   } else if (strcmp(topic, topicCfgSchedModeSet) == 0) {
     uint8_t mode = (strcmp(payload, "interval") == 0) ? 1 :
                     (strcmp(payload, "never") == 0) ? 2 : 0;
@@ -667,23 +560,6 @@ void handleConfigSet(const char* topic, const char* payload) {
     char timeBuf[6];
     minsToTimeStr(mins, timeBuf, sizeof(timeBuf));
     mqttManager.publish(topicCfgAnchorTime, timeBuf, true);
-  } else {
-    // Check schedule topics (payload is "HH:MM" string)
-    for (int i = 0; i < 8; i++) {
-      if (strcmp(topic, topicCfgSchedSet[i]) == 0) {
-        uint16_t mins = timeStrToMins(payload);
-        configStore.setScheduleTime(i, mins);
-        // Expand schedule count if setting a slot beyond current count
-        uint8_t currentCount = configStore.getScheduleCount();
-        if (i >= currentCount) {
-          configStore.setScheduleCount(i + 1);
-        }
-        char timeBuf[6];
-        minsToTimeStr(mins, timeBuf, sizeof(timeBuf));
-        mqttManager.publish(topicCfgSched[i], timeBuf, true);
-        break;
-      }
-    }
   }
 
   // Push updated config to WebSocket clients immediately

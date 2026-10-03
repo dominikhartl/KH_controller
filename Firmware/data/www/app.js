@@ -2,56 +2,7 @@
   'use strict';
 
   var MAX_SCHEDULES = 8;
-
-  // Raw experiments are visible independently from retained control/history KH.
-  var rawHistoryLoading = false, rawHistoryRunId = null, rawHistoryRows = [];
-  function parseRawAttempts(text) {
-    return text.trim().split(/\r?\n/).map(function(line) {
-      var c = line.split(',');
-      if (c.length < 13 || c[3] !== '1') return null;
-      var timestamp = Number(c[0]), id = Number(c[1]);
-      if (!Number.isFinite(timestamp) || timestamp <= 0 || !Number.isFinite(id) || id <= 0) return null;
-      var value = c[2].trim() === '' ? NaN : Number(c[2]);
-      var temp = c[6].trim() === '' ? NaN : Number(c[6]);
-      return {ts:timestamp, id:id, kh:Number.isFinite(value) ? value : null,
-        temp:Number.isFinite(temp) ? temp : null,
-        status:c[5] === '1' ? 'Hardware fault' : !Number.isFinite(value) ? 'Failed' : c[4] === '1' ? 'Flagged' : 'Completed'};
-    }).filter(function(r) { return r !== null; }).sort(function(a,b) { return b.ts-a.ts; });
-  }
-  function renderRawAttempts(rows) {
-    var el = document.getElementById('raw-experiment-results');
-    if (!el) return;
-    el.textContent = '';
-    if (!rows.length) { el.textContent = 'No raw experiments recorded.'; return; }
-    var table = document.createElement('table');
-    table.style.cssText = 'width:100%;border-collapse:collapse;font-size:0.85em';
-    var heading = document.createElement('tr');
-    ['Completed','dKH','°C','Status'].forEach(function(label) {
-      var cell = document.createElement('th'); cell.textContent = label; heading.appendChild(cell);
-    });
-    table.appendChild(heading);
-    rows.forEach(function(row) {
-      var tr = document.createElement('tr'); tr.style.borderTop = '1px solid var(--border)';
-      var date = new Date(row.ts*1000);
-      [date.toLocaleDateString(undefined,{month:'short',day:'numeric'})+' '+date.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'}),
-        row.kh === null ? '—' : row.kh.toFixed(3), row.temp === null ? '—' : row.temp.toFixed(2), row.status].forEach(function(value) {
-          var td = document.createElement('td'); td.textContent = value; td.style.padding = '8px 4px'; tr.appendChild(td);
-        });
-      table.appendChild(tr);
-    });
-    el.appendChild(table);
-  }
-  function loadRawAttempts() {
-    if (rawHistoryLoading) return;
-    rawHistoryLoading = true;
-    fetch('/history/attempts.csv', {cache:'no-store'}).then(function(response) {
-      if (response.status === 404 || response.status === 204) return '';
-      if (!response.ok) throw new Error('History request failed');
-      return response.text();
-    }).then(function(text) { rawHistoryRows = parseRawAttempts(text); renderRawAttempts(rawHistoryRows); renderKHChart(); }).catch(function() {
-      setText('raw-experiment-results', 'Raw experiment history unavailable. Reconnect to retry.');
-    }).finally(function() { rawHistoryLoading = false; });
-  }
+  var lastProbeHealth = null;
 
   // --- WebSocket ---
   var ws, wsOk = false, reconnTimer, reconnDelay = 3000;
@@ -64,26 +15,16 @@
     ws.onopen = function() {
       if (reconnTimer) { clearTimeout(reconnTimer); reconnTimer = null; }
       reconnDelay = 3000;  // Reset backoff on successful connection
-      wsOk = true;
+      wsOk = true; stateReady = false; applyControlState();
       lastMsgTime = Date.now();
       setDot('ws', true);
-      loadRawAttempts();
-      // Spark fetches first (always 7d). Order is preserved over WS so the
-      // first kh/ph history responses fill sparkKhData/sparkPhData.
-      sparkFetchPending.kh = true;
-      sparkFetchPending.ph = true;
-      ws.send(JSON.stringify({type:'getHistory', sensor:'kh', days: 7}));
-      ws.send(JSON.stringify({type:'getHistory', sensor:'ph', days: 7}));
-      // Chart fetches at user-selected range (skip if the spark fetch already covers it)
-      if (chartDays !== 7) {
-        ws.send(JSON.stringify({type:'getHistory', sensor:'kh', days: chartDays}));
-        ws.send(JSON.stringify({type:'getHistory', sensor:'ph', days: chartDays}));
-      }
-      ws.send(JSON.stringify({type:'getHistory', sensor:'gran', days: chartDays}));
-      ws.send(JSON.stringify({type:'getHistory', sensor:'precision'}));
+      refreshHistory();
+      requestHistory('precision',7,'chart');
     };
     ws.onclose = function() {
       wsOk = false;
+      stateReady = false; applyControlState();
+      Object.keys(pendingSaves).forEach(function(key){showConfigFeedback(configTarget(key),'Save not confirmed — disconnected.',false);});
       setDot('ws', false);
       if (!reconnTimer) {
         reconnTimer = setTimeout(connect, reconnDelay);
@@ -92,6 +33,8 @@
     };
     ws.onerror = function() {
       wsOk = false;
+      stateReady = false; applyControlState();
+      Object.keys(pendingSaves).forEach(function(key){showConfigFeedback(configTarget(key),'Save not confirmed — disconnected.',false);});
       setDot('ws', false);
       // Force close to trigger onclose -> reconnect (onerror alone may not fire onclose)
       if (ws.readyState !== 3) ws.close();
@@ -114,37 +57,78 @@
   }, 5000);
 
   function send(obj) {
-    if (ws && ws.readyState === 1) {
-      ws.send(JSON.stringify(obj));
-    } else {
-      addLogEntry('error', 'Not connected \u2014 command not sent');
+    if (wsOk && ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify(obj)); return true; } catch (e) {}
     }
+    addLogEntry('error', 'Not connected — command not sent');
+    return false;
+  }
+
+  var sampleCalibrationNeedsRun = false, sampleCalibrationRunning = false;
+  var hclDeviceValue = null;
+  var deviceBusy = false, stateReady = false, activeOperation = '', pendingCommand = '', stopping = false;
+  var ezoActiveState = false, ezoCalPoints = 0;
+  function applyControlState() {
+    var ready = wsOk && stateReady;
+    document.querySelectorAll('[id^="cfg-"], [data-cmd], [data-save-config], #btn-upload-fw, .sched-mode-btn, #sched-grid input, #sched-grid button, #sched-add, #sched-interval-hours, #sched-anchor-time').forEach(function(el) {
+      var cmd = el.getAttribute('data-cmd');
+      var abort = cmd === 'abort';
+      var prereq = ezoActiveState && ((cmd === '4' && ezoCalPoints < 1) || (cmd === '10' && ezoCalPoints < 2));
+      el.disabled = !ready || (abort ? stopping : (deviceBusy || !!pendingCommand || prereq));
+    });
+    var banner = document.getElementById('connection-status');
+    if (banner) {
+      banner.hidden = ready;
+      banner.textContent = wsOk ? 'Synchronizing device state… readings may be stale.' : 'Disconnected — readings are stale. Reconnecting…';
+    }
+    setText('command-status', stopping ? 'Stopping… waiting for device confirmation.' : pendingCommand ? 'Command sent — waiting for device confirmation.' : '');
+  }
+  function sendCommand(cmd) {
+    if (!wsOk || !stateReady || (cmd !== 'abort' && (deviceBusy || pendingCommand))) return false;
+    if(cmd==='cs' && (pendingSaves.sample_cal_revs || document.getElementById('cfg-sample_cal_revs')._uiDirty)) {showConfigFeedback(configTarget('sample_cal_revs'),'Not saved — confirm revolutions before running calibration.',false);return false;}
+    if (!send({type:'cmd',cmd:cmd})) return false;
+    if (cmd === 'abort') stopping = true; else pendingCommand = cmd;
+    applyControlState();
+    return true;
+  }
+  function syncOperation(d) {
+    stateReady = true;
+    if (d.busy !== undefined) deviceBusy = !!d.busy;
+    if (d.operation !== undefined) activeOperation = d.operation;
+    pendingCommand = '';
+    if(deviceBusy && activeOperation==='cs' && !sampleCalibrationRunning){sampleCalibrationNeedsRun=false;sampleCalibrationRunning=true;}
+    if(!deviceBusy)sampleCalibrationRunning=false;
+    if (!deviceBusy) { stopping = false; activeOperation = ''; opActive = false; scheduleBannerHide(); }
+    ['btn-motor-diag-sample','btn-motor-diag-titrate'].forEach(function(id, i) {
+      var b = document.getElementById(id); if (!b) return;
+      var cmd = i ? 'dt' : 'ds', active = deviceBusy && activeOperation === cmd;
+      b.setAttribute('data-cmd', active ? 'abort' : cmd);
+      b.textContent = active ? (stopping ? 'Stopping…' : 'Abort') : (i ? 'Titration Pump' : 'Sample Pump');
+      b.classList.toggle('warn', active);
+      if (active) motorDiagRunning = id;
+    });
+    if (!deviceBusy) motorDiagRunning = null;
+    var stop = document.getElementById('stop-operation');
+    if (stop) stop.hidden = !deviceBusy;
+    applyControlState();
   }
 
   // --- Event log ---
-  var LOG_MAX = 40;
-
-  function addLogEntry(type, text, epochTs) {
+  var activityLog;
+  function getActivityLog() {
     var container = document.getElementById('log-container');
-    if (!container) return;
-    var entry = document.createElement('div');
-    entry.className = 'log-entry ' + type;
-    var t = epochTs ? new Date(epochTs * 1000) : new Date();
-    entry.innerHTML = '<span class="log-time">' + pad(t.getHours()) + ':' + pad(t.getMinutes()) + ':' + pad(t.getSeconds()) + '</span><span class="log-text">' + escHtml(text) + '</span>';
-    container.insertBefore(entry, container.firstChild);
-    while (container.children.length > LOG_MAX) {
-      container.removeChild(container.lastChild);
-    }
+    if (!activityLog && container) activityLog = KHActivityLog.mount(container, 40);
+    return activityLog;
   }
-
+  function addLogEntry(type, text, epochTs, measurement) {
+    var log = getActivityLog();
+    if (log) log.append({t:type, text:text,
+      ts:epochTs === undefined ? Math.floor(Date.now() / 1000) : epochTs,
+      measurement:measurement});
+  }
   function loadLogData(entries) {
-    var container = document.getElementById('log-container');
-    if (!container || !entries || entries.length === 0) return;
-    container.innerHTML = '';
-    // entries are oldest-first from server; insert each at top so newest ends up on top
-    for (var i = 0; i < entries.length; i++) {
-      addLogEntry(entries[i].t, entries[i].text, entries[i].ts);
-    }
+    var log = getActivityLog();
+    if (log) log.replace(entries || []);
   }
 
   function escHtml(s) {
@@ -245,10 +229,10 @@
     if (d.type === 'state') updateState(d);
     else if (d.type === 'mesPh') updateLivePH(d);
     else if (d.type === 'mesStart') { clearLiveChart(); setMeasuringMode(true); showLiveBanner(true, 'KH'); }
-    else if (d.type === 'mesData') { loadMesData(d); setMeasuringMode(false); showLiveBanner(false); }
+    else if (d.type === 'mesData') { loadMesData(d); }
     else if (d.type === 'history') updateHistory(d);
     else if (d.type === 'msg') {
-      addLogEntry('msg', d.text);
+      addLogEntry('msg', d.text, d.ts, d.measurement);
       // Use the most recent operation message as the live-banner label
       // for any non-measurement progress events that follow.
       if (d.text) lastOpMessage = d.text.replace(/[…\.]+$/, '').trim();
@@ -259,16 +243,14 @@
       }
       if (d.text.indexOf('already running') !== -1) resetHWDiagUI();
     }
-    else if (d.type === 'error') { addLogEntry('error', d.text); updateProgress(100); setMeasuringMode(false); showLiveBanner(false); }
+    else if (d.type === 'error') { addLogEntry('error', d.text || d.message, d.ts, d.measurement); }
     else if (d.type === 'logData') loadLogData(d.entries);
     else if (d.type === 'granData') updateGranChart(d);
     else if (d.type === 'progress') updateProgress(d.pct);
     else if (d.type === 'motorDiag') showMotorDiag(d);
     else if (d.type === 'hwDiagDone') showHWDiagDone();
-    else if (d.type === 'configResult') {
-      var inp = document.getElementById('cfg-' + d.key);
-      if (inp) showConfigFeedback(inp, d.ok);
-    }
+    else if (d.type === 'configResult') handleConfigResult(d);
+    else if (d.type === 'scheduleResult') handleScheduleResult(d);
   }
 
   function clearLiveChart() {
@@ -297,9 +279,12 @@
   }
 
   function updateState(d) {
-    if (d.busy === false && d.runId !== undefined && d.runId !== rawHistoryRunId) {
-      rawHistoryRunId = d.runId;
-      loadRawAttempts();
+    var wasBusy=deviceBusy;
+    syncOperation(d);
+    if (wasBusy && !deviceBusy) refreshHistory();
+    if (d.temp_sensor !== undefined) {
+      var manualTemperature = document.getElementById('manual-temperature-setting');
+      if (manualTemperature) manualTemperature.hidden = d.temp_sensor === true;
     }
     // Device name and version
     if (d.deviceName) {
@@ -354,15 +339,19 @@
       setText('val-mesph', mesPhVal > 0 ? mesPhVal.toFixed(2) : '--');
     }
 
-    // HCl tank fill (now horizontal bar; width-based)
     if (d.hclVol !== undefined) {
-      var hclMax = 5000;
-      var hclPct = Math.max(0, Math.min(100, ((d.hclVol || 0) / hclMax) * 100));
-      var fill = document.getElementById('hcl-fill');
-      if (fill) fill.style.width = hclPct + '%';
-      setText('val-hcl', d.hclVol ? Math.round(d.hclVol) : '--');
-      updateAlerts({ hclVol: d.hclVol });
+      hclDeviceValue=d.hclVol;
+      setText('val-hcl', Number.isFinite(d.hclVol) && d.hclVol >= 0 ? Math.round(d.hclVol) : '--');
+      setInput('cfg-hcl_volume', d.hclVol);
+      updateAlerts({hclVol:d.hclVol});
     }
+    ['khTs','samplePhTs'].forEach(function(key) { if (d[key] !== undefined) freshness[key]=d[key]; });
+    updateFreshness();
+    if (d.latestAttempt) {
+      var attempt=d.latestAttempt;
+      setText('latest-attempt', 'Latest attempt: '+attempt.status+(Number.isFinite(attempt.value) ? ' · '+attempt.value.toFixed(2)+' dKH' : '')+' · '+fmtDate(attempt.ts)+(attempt.reason ? ' · '+attempt.reason : ''));
+    }
+    if (wsOk && Date.now()-lastHistoryRefresh > 60000 && !deviceBusy) refreshHistory();
 
     // Status dots (only update when present)
     if (d.wifiOk !== undefined) setDot('wifi', d.wifiOk);
@@ -373,7 +362,7 @@
     // Measuring state sync — shows/hides Abort button for all clients
     if (d.measuring != null) {
       setMeasuringMode(!!d.measuring);
-      if (d.busy != null) setBusyControls(d.busy);
+      applyControlState();
       if (!!d.measuring) showLiveBanner(true, 'KH');
       else showLiveBanner(false);
     }
@@ -421,8 +410,11 @@
       setInput('cfg-hcl_molarity', d.config.hcl_molarity);
       setInput('cfg-cal_drops', d.config.cal_drops / 100);
       if (_initCalDropsRevs === null) _initCalDropsRevs = d.config.cal_drops / 100;
+      if(d.config.sample_cal_revs!==undefined){
+        if(_initSampleCalRevs!==null && d.config.sample_cal_revs!==_initSampleCalRevs && configTarget('sample_cal_vol')._uiDirty)sampleCalibrationNeedsRun=true;
+        _initSampleCalRevs=d.config.sample_cal_revs;
+      }
       setInput('cfg-sample_cal_revs', d.config.sample_cal_revs);
-      if (_initSampleCalRevs === null) _initSampleCalRevs = d.config.sample_cal_revs;
       setInput('cfg-fast_ph', d.config.fast_ph);
       setInput('cfg-endpoint_method', d.config.endpoint_method);
       setInput('cfg-min_start_ph', d.config.min_start_ph);
@@ -430,7 +422,6 @@
       setInput('cfg-mix_delay', d.config.mix_delay);
       setInput('cfg-gran_min_r2', d.config.gran_min_r2);
       setInput('cfg-gran_readings', d.config.gran_readings);
-      setInput('cfg-kh_ema_alpha', d.config.kh_ema_alpha);
       setInput('cfg-drop_ul', d.config.drop_ul);
       setInput('cfg-gran_burst_rpm', d.config.gran_burst_rpm);
       setInput('cfg-gran_burst_accel', d.config.gran_burst_accel);
@@ -440,7 +431,8 @@
       setText('titration-cal-current', d.config.pending_titration_units > 0 ? 'Pending replay: ' + (d.config.pending_titration_units / 100) + ' revs — submit measured volume to apply' : (d.config.titration_vol > 0 ? '(current: ' + d.config.titration_vol.toFixed(2) + ' mL)' : ''));
       setInput('cfg-fill_brst_n', d.config.fill_brst_n);
       setInput('cfg-fill_pls_n', d.config.fill_pls_n);
-      setInput('cfg-max_acid_ml', d.config.max_acid_ml);
+      setText('measurement-setup-summary', 'Sample: ' + (d.config.sample_cal_vol || '—') + ' mL · Sensor: ' + (d.config.ph_sensor_name || 'Unknown'));
+      setText('calculated-acid-limit', Number.isFinite(d.config.max_acid_ml) ? d.config.max_acid_ml.toFixed(2) + ' mL' : 'Invalid calibration');
       setInput('cfg-fast_step_ul', d.config.fast_step_ul);
       setInput('cfg-meas_temp_c', d.config.meas_temp_c);
       setInput('cfg-buf_ph4', d.config.buf_ph4);
@@ -455,7 +447,7 @@
       setInput('cfg-mqtt_pass', d.config.mqtt_pass);
       if (d.config.ph_sensor != null) {
         var phSel = document.getElementById('cfg-ph_sensor');
-        if (phSel) phSel.value = d.config.ph_sensor;
+        setInput('cfg-ph_sensor',d.config.ph_sensor);
       }
       updateEZOUI(d.config);
 
@@ -488,24 +480,26 @@
     if (d.schedule) updateScheduleInputs(d.schedule);
 
     // Schedule mode
-    if (d.schedMode !== undefined) {
+    if (!scheduleDirty && d.schedMode !== undefined) {
       currentSchedMode = d.schedMode;
       setSchedModeUI(currentSchedMode);
     }
-    if (d.intervalHours !== undefined) {
+    if (!scheduleDirty && d.intervalHours !== undefined) {
       currentIntervalHours = d.intervalHours;
       var sel = document.getElementById('sched-interval-hours');
       if (sel && document.activeElement !== sel) sel.value = d.intervalHours;
     }
-    if (d.anchorTime !== undefined) {
+    if (!scheduleDirty && d.anchorTime !== undefined) {
       currentAnchorTime = d.anchorTime;
       var anchInp = document.getElementById('sched-anchor-time');
       if (anchInp && document.activeElement !== anchInp) anchInp.value = minsToTime(d.anchorTime);
     }
     updateIntervalPreview();
+    if (d.config && d.config.timezone) setText('schedule-timezone','Device timezone: '+d.config.timezone);
 
     // Probe health
     if (d.probe) updateProbeHealth(d.probe);
+    applyControlState();
   }
 
   function effClass(v, ezo) {
@@ -514,6 +508,7 @@
   }
 
   function updateProbeHealth(p) {
+    lastProbeHealth = p;
     var isEzo = !!p.ezo;
 
     // Toggle analog-only / ezo-only items
@@ -534,6 +529,7 @@
     var probeInd = document.getElementById('ind-probe');
     if (probeInd) {
       var h = p.health || '';
+      probeInd.setAttribute('aria-label','Probe health: '+(p.health||'unknown'));
       probeInd.className = 'si' + ((h === 'Good') ? ' on' : (h === 'Fair') ? ' warn' : (h === 'Replace') ? ' err' : '');
     }
     // System tab probe overview cell
@@ -612,8 +608,6 @@
     }
 
     // Relative slope/reference drift; no unsupported hardware-health threshold.
-    var slopeEl = document.getElementById('probe-gran-slope');
-    if (slopeEl) slopeEl.textContent = granSlopeDisplay(p);
 
     // pH calibration mV per column
     var fmv = function(v) { return (isNaN(v) || v === 0) ? '--' : v.toFixed(0) + ' mV'; };
@@ -649,7 +643,6 @@
 
     // Noise trend chart (from gran history data)
     renderNoiseTrend();
-    renderSlopeTrend();
   }
 
   function updateEZOUI(cfg) {
@@ -673,21 +666,9 @@
     var calMvEls = document.querySelectorAll('.cal-mv');
     calMvEls.forEach(function(el) { el.style.display = ezoActive ? 'none' : ''; });
 
-    // Enforce EZO calibration order: mid (7) first, then low (4), then high (10)
-    var btn4 = document.querySelector('[data-cmd="4"]');
-    var btn10 = document.querySelector('[data-cmd="10"]');
-    if (ezoActive && btn4 && btn10) {
-      var calPts = cfg.ezo_cal_points || 0;
-      btn4.disabled = (calPts < 1);   // Need mid-point first
-      btn10.disabled = (calPts < 2);  // Need mid + low first
-      btn4.title = calPts < 1 ? 'Calibrate pH 7 first' : '';
-      btn10.title = calPts < 2 ? 'Calibrate pH 7 and pH 4 first' : '';
-    } else if (btn4 && btn10) {
-      btn4.disabled = false;
-      btn10.disabled = false;
-      btn4.title = '';
-      btn10.title = '';
-    }
+    ezoActiveState = !!ezoActive;
+    ezoCalPoints = cfg.ezo_cal_points || 0;
+    applyControlState();
   }
 
   function renderNoiseTrend() {
@@ -707,31 +688,6 @@
     noiseChart.options.scales.x.min = data[0][0];
     noiseChart.options.scales.x.max = data[data.length - 1][0];
     noiseChart.update();
-  }
-
-  function granSlopeDisplay(p) {
-    if (!Number.isFinite(p.granSlopeRatio) || p.granSlopeRatio <= 0) return '--';
-    var text = p.granSlopeRatio.toFixed(3);
-    if (Number.isFinite(p.granSlopeDriftPct)) {
-      text += ' (' + (p.granSlopeDriftPct >= 0 ? '+' : '') + p.granSlopeDriftPct.toFixed(1) + '% vs reference)';
-    } else text += ' (reference unavailable)';
-    return text;
-  }
-
-  // Per-run Gran slope / acid molarity. Interpret alongside calibration and chemistry.
-  function renderSlopeTrend() {
-    if (!slopeChart) return;
-    var data = [];
-    for (var i = 0; granHistoryData && i < granHistoryData.length; i++) {
-      var sr = granHistoryData[i][11];
-      if (Number.isFinite(sr) && sr > 0) data.push([granHistoryData[i][0], sr]);
-    }
-    slopeChart.data.datasets[0].data = data.map(function(e) { return {x: e[0], y: e[1]}; });
-    slopeChart.data.datasets[0].borderColor = '#64a8ff';
-    slopeChart.data.datasets[0].pointBackgroundColor = '#64a8ff';
-    slopeChart.options.scales.x.min = data.length ? data[0][0] : undefined;
-    slopeChart.options.scales.x.max = data.length ? data[data.length - 1][0] : undefined;
-    slopeChart.update();
   }
 
   function updateLivePH(d) {
@@ -804,69 +760,66 @@
 
   }
 
+  var historySequence = 0, historyRequests = {}, historyLoading = {}, historyErrors = {}, freshness = {}, lastHistoryRefresh = 0;
+  function requestHistory(sensor, days, purpose) {
+    var key = (purpose || 'chart') + '-' + sensor, id = ++historySequence;
+    historyRequests[key] = id;
+    historyLoading[key] = true;
+    delete historyErrors[key];
+    send({type:'getHistory',sensor:sensor,days:days || 7,purpose:purpose || 'chart',requestId:id});
+    updateHistoryStatus();
+  }
+  function refreshHistory() {
+    if (!wsOk) return;
+    ['kh','ph'].forEach(function(sensor) { requestHistory(sensor,7,'spark'); });
+    ['kh','ph','gran'].forEach(function(sensor) { requestHistory(sensor,chartDays,'chart'); });
+    lastHistoryRefresh = Date.now();
+  }
+  function updateHistoryStatus() {
+    var tab = document.querySelector('.seg .tab.active'), mode = tab ? tab.dataset.tab : 'kh';
+    var data = mode === 'kh' ? khHistoryData : mode === 'ph' ? phHistoryData : granHistoryData;
+    setText('history-status', !wsOk ? 'Disconnected — showing retained chart data.' : historyErrors['chart-'+mode] ? historyErrors['chart-'+mode]+' — change range to retry.' : mode === 'live' ? (isMeasuring ? 'Live measurement' : 'Last available titration curve') : historyLoading['chart-'+mode] ? 'Loading selected range…' : data && data.length ? '' : 'No data in this range.');
+  }
+  function updateFreshness() {
+    [['kh-meta','khTs','Last accepted KH'],['ph-meta','samplePhTs','Sample at KH test']].forEach(function(item) {
+      var ts = freshness[item[1]], el = document.getElementById(item[0]); if (!el) return;
+      el.textContent = item[2] + ': ' + (ts >= 946684800 ? fmtDate(ts)+' · '+fmtAgo(Math.max(0,Math.floor(Date.now()/1000-ts))) : 'time unavailable');
+      el.title = ts >= 946684800 ? new Date(ts*1000).toLocaleString() : 'Measurement time unavailable';
+    });
+  }
   function updateHistory(d) {
-    if (!d.data || !d.sensor) return;
-    if (d.sensor === 'gran') {
-      granHistoryData = d.data;
-      updateGranHistChart();
-      renderKHChart(); // gran data used for score coloring
-      renderNoiseTrend();
-      renderSlopeTrend();
+    if (!d.sensor) return;
+    var sparkKey = 'spark-' + d.sensor, chartKey = 'chart-' + d.sensor;
+    var spark = d.requestId === historyRequests[sparkKey];
+    var chart = d.requestId === historyRequests[chartKey];
+    if (!spark && !chart) return; // Never apply an older range or unknown response.
+    historyLoading[spark ? sparkKey : chartKey] = false;
+    if(d.error){historyErrors[spark ? sparkKey : chartKey]=d.error;updateHistoryStatus();return;}
+    if(!d.data)return;
+    delete historyErrors[spark ? sparkKey : chartKey];
+    if (spark) {
+      if (d.sensor === 'kh') { sparkKhData = d.data; renderHeroKhSpark(); }
+      if (d.sensor === 'ph') { sparkPhData = d.data; renderHeroPhSpark(); }
       return;
     }
-    if (d.sensor === 'precision') {
-      renderPrecisionHistory(d.data);
-      return;
-    }
-    if (d.sensor === 'kh') {
-      // First kh response after WS open is the dedicated 7d spark fetch.
-      if (sparkFetchPending.kh) {
-        sparkKhData = d.data;
-        sparkFetchPending.kh = false;
-        renderHeroKhSpark();
-        // If the user's chart range is also 7d, this same data feeds the chart.
-        if (chartDays === 7) {
-          khHistoryData = d.data;
-          renderKHChart();
-        }
-      } else {
-        khHistoryData = d.data;
-        renderKHChart();
-      }
-      return;
-    }
-    // pH history
+    if (d.sensor === 'gran') { granHistoryData=d.data; updateGranHistChart(); renderKHChart(); renderNoiseTrend(); if(lastProbeHealth) updateProbeHealth(lastProbeHealth); }
+    if (d.sensor === 'precision') renderPrecisionHistory(d.data);
+    if (d.sensor === 'kh') { khHistoryData=d.data; renderKHChart(); }
     if (d.sensor === 'ph') {
-      var phData = d.data;
-      if (sparkFetchPending.ph) {
-        sparkPhData = phData;
-        sparkFetchPending.ph = false;
-        renderHeroPhSpark();
-        if (chartDays !== 7) return;  // chart will be filled by a later response
-      }
-      phHistoryData = phData;
+      phHistoryData=d.data;
       if (phChart) {
-        phChart.data.datasets[0].data = phData.map(function(p) { return {x: p[0], y: p[1]}; });
-        if (phData.length > 0) {
-          phChart.options.scales.x.min = phData[0][0];
-          phChart.options.scales.x.max = phData[phData.length - 1][0];
-        }
+        phChart.data.datasets[0].data=d.data.map(function(p){return {x:p[0],y:p[1]};});
+        phChart.options.scales.x.min=d.data.length ? d.data[0][0] : undefined;
+        phChart.options.scales.x.max=d.data.length ? d.data[d.data.length-1][0] : undefined;
         phChart.update();
       }
-      if (phData.length > 0) {
-        var lastTs = phData[phData.length - 1][0];
-        var ago = Math.max(0, Math.floor((Date.now()/1000 - lastTs)));
-        setText('ph-meta', 'last reading ' + fmtAgo(ago));
-      }
     }
+    updateHistoryStatus();
   }
 
   function renderKHChart() {
     if (!khChart) return;
     var data = khHistoryData || [];
-    var cutoff = chartDays > 0 ? Date.now()/1000 - chartDays*86400 : 0;
-    var experiments = rawHistoryRows.filter(function(r) { return r.kh !== null && r.ts >= cutoff; }).map(function(r) { return {x:r.ts,y:r.kh}; }).sort(function(a,b) { return a.x-b.x; });
-    khChart.data.datasets[5].data = experiments;
     if (!data || data.length === 0) {
       khChart.data.labels = [];
       khChart.data.datasets[0].data = [];
@@ -874,10 +827,6 @@
       khChart.data.datasets[2].data = [];
       khChart.data.datasets[3].data = [];
       khChart.data.datasets[4].data = [];
-      if (experiments.length) {
-        khChart.options.scales.x.min = experiments[0].x;
-        khChart.options.scales.x.max = experiments[experiments.length-1].x;
-      }
       delete khChart.options.scales.y.min; delete khChart.options.scales.y.max;
       khChart.update();
       return;
@@ -979,7 +928,7 @@
     // Enforce minimum 1.5 dKH span on y-axis (include forecast points)
     var vals = khChart.data.datasets[0].data.map(function(p) { return p.y; }).filter(function(v) { return v != null; });
     var forecastVals = khChart.data.datasets[4].data.map(function(p) { return p.y; }).filter(function(v) { return v != null; });
-    vals = vals.concat(forecastVals, experiments.map(function(p) { return p.y; }));
+    vals = vals.concat(forecastVals);
     if (vals.length > 0) {
       var mn = Math.min.apply(null, vals);
       var mx = Math.max.apply(null, vals);
@@ -992,9 +941,8 @@
         delete khChart.options.scales.y.max;
       }
     }
-    khChart.options.scales.x.min = experiments.length ? Math.min(data[0][0],experiments[0].x) : data[0][0];
+    khChart.options.scales.x.min = data[0][0];
     var xMax = data[data.length - 1][0];
-    if (experiments.length) xMax = Math.max(xMax, experiments[experiments.length-1].x);
     if (predCurveData.length > 0) xMax = Math.max(xMax, predCurveData[predCurveData.length - 1][0]);
     khChart.options.scales.x.max = xMax;
     khChart.update();
@@ -1016,7 +964,7 @@
   }
 
   // --- Charts ---
-  var khChart, phChart, liveChart, granChart, granHistChart, effChart, noiseChart, precisionChart, slopeChart;
+  var khChart, phChart, liveChart, granChart, granHistChart, effChart, noiseChart, precisionChart;
   var sparkKhChart, sparkPhChart;     // hero-card mini charts
   var phHistoryData = null;            // last fetched pH history (matches chart range)
   var sparkKhData = null;              // dedicated 7-day window for hero KH spark
@@ -1059,7 +1007,6 @@
         { label: 'Trend', data: [], borderColor: 'rgba(255,159,10,0.6)', borderWidth: 2, borderDash: [6,3], pointRadius: 0, showLine: true, tension: 0, spanGaps: true, yAxisID: 'y', order: 0 },
         { label: 'Forecast', data: [], borderColor: 'rgba(10,132,255,0.35)', borderWidth: 2, borderDash: [4,4], pointRadius: 0, showLine: true, cubicInterpolationMode: 'monotone', tension: 0.4, yAxisID: 'y', order: 2 },
         { label: 'ForecastPts', data: [], backgroundColor: 'rgba(10,132,255,0.3)', borderColor: 'rgba(10,132,255,0.3)', borderWidth: 0, pointRadius: 4, showLine: false, yAxisID: 'y', order: 1 },
-        { label: 'Experiment KH', data: [], backgroundColor: '#ff9f0a', borderColor: '#ff9f0a', pointRadius: 4, pointStyle: 'triangle', showLine: false, yAxisID: 'y', order: 0 }
       ] },
       options: {
         responsive: true, maintainAspectRatio: false, animation: false,
@@ -1149,15 +1096,6 @@
       data: { datasets: [{ data: [], borderColor: '#30d158', borderWidth: 2, pointRadius: 3, pointBackgroundColor: '#30d158', showLine: true, tension: 0.1 }] },
       options: probeChartOpts('Probe Noise', 'mV')
     });
-
-    var slopeCanvas = document.getElementById('chart-slope');
-    if (slopeCanvas) {
-      slopeChart = new Chart(slopeCanvas, {
-        type: 'scatter',
-        data: { datasets: [{ data: [], borderColor: '#64a8ff', borderWidth: 2, pointRadius: 3, pointBackgroundColor: '#64a8ff', showLine: true, tension: 0.1 }] },
-        options: probeChartOpts('Gran slope / acid molarity', '')
-      });
-    }
 
     var precCanvas = document.getElementById('precision-chart');
     if (precCanvas) {
@@ -1250,8 +1188,8 @@
     var tabs = document.querySelectorAll('.seg .tab[data-tab]');
     tabs.forEach(function(t) {
       t.addEventListener('click', function() {
-        tabs.forEach(function(tt) { tt.classList.remove('active'); });
-        t.classList.add('active');
+        tabs.forEach(function(tt) { tt.classList.remove('active'); tt.setAttribute('aria-selected','false');tt.tabIndex=-1; });
+        t.classList.add('active');t.setAttribute('aria-selected','true');t.tabIndex=0;
         applyHistoryMode(t.getAttribute('data-tab'));
       });
     });
@@ -1261,11 +1199,12 @@
       btn.addEventListener('click', function() {
         document.querySelectorAll('.range-btn').forEach(function(b) { b.classList.remove('active'); });
         btn.classList.add('active');
+        document.querySelectorAll('.range-btn').forEach(function(b){b.setAttribute('aria-pressed',String(b===btn));});
         chartDays = parseInt(btn.getAttribute('data-days'));
         if (wsOk) {
-          ws.send(JSON.stringify({type:'getHistory', sensor:'kh', days: chartDays}));
-          ws.send(JSON.stringify({type:'getHistory', sensor:'ph', days: chartDays}));
-          ws.send(JSON.stringify({type:'getHistory', sensor:'gran', days: chartDays}));
+          requestHistory('kh',chartDays,'chart');
+          requestHistory('ph',chartDays,'chart');
+          requestHistory('gran',chartDays,'chart');
         }
       });
     });
@@ -1280,6 +1219,7 @@
   }
 
   function applyHistoryMode(sel) {
+    updateHistoryStatus();
     // Hide all chart canvases inside the main chart container
     ['kh','ph','live','gran-hist'].forEach(function(id) {
       var el = document.getElementById('chart-' + id);
@@ -1315,12 +1255,6 @@
 
   // Only the KH button toggles to "Abort" during a measurement. pH measurements
   // are short and don't need an abort affordance, so the pH button is left alone.
-  function setBusyControls(busy) {
-    document.querySelectorAll('[id^="cfg-"], [data-cmd], #btn-upload-fw').forEach(function(el) {
-      el.disabled = el.getAttribute('data-cmd') === 'abort' ? false : !!busy;
-    });
-  }
-
   function setMeasuringMode(active) {
     isMeasuring = !!active;
     if (!active) measPhase = 0;  // reset so updateProgress falls back to non-measurement path
@@ -1339,7 +1273,7 @@
         btnKH.setAttribute('data-cmd', orig);
         btnKH.removeAttribute('data-original-cmd');
       }
-      btnKH.textContent = 'Measure';
+      btnKH.textContent = 'Measure KH';
       btnKH.style.background = '';
       btnKH.style.color = '';
     }
@@ -1356,7 +1290,7 @@
       if (status) { status.textContent = text; status.style.display = 'block'; }
       // Refresh history after final result
       if (text.indexOf('Precision: ') === 0 && ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({type:'getHistory', sensor:'precision'}));
+        requestHistory('precision',7,'chart');
       }
     }
   }
@@ -1415,8 +1349,9 @@
         var cmd = btn.getAttribute('data-cmd');
         if (!cmd) return;
         if (cmd === 'o' && !confirm('Restart the device?')) return;
-        if (cmd === 'p') addLogEntry('msg', 'Measuring pH...');
-        send({ type: 'cmd', cmd: cmd });
+        if (cmd === '7' && ezoActiveState && !confirm('EZO pH 7 calibration clears previous calibration points. Continue?')) return;
+        if (!sendCommand(cmd)) return;
+        if (cmd === 'H') startHWDiagUI();
         // Brief visual flash on press
         btn.style.opacity = '0.6';
         setTimeout(function() { btn.style.opacity = ''; }, 200);
@@ -1425,54 +1360,68 @@
   }
 
   // --- Config inputs ---
-  function showConfigFeedback(el, ok) {
-    var fb = el.parentElement && el.parentElement.querySelector('.config-fb');
-    if (!fb) {
-      fb = document.createElement('span');
-      fb.className = 'config-fb';
-      fb.style.cssText = 'margin-left:6px;font-size:0.8em;opacity:0;transition:opacity 0.3s';
-      el.parentElement.appendChild(fb);
-    }
-    fb.textContent = ok ? 'Saved' : 'Error';
-    fb.style.color = ok ? '#4a4' : '#c44';
-    fb.style.opacity = '1';
-    setTimeout(function() { fb.style.opacity = '0'; }, 1500);
+  var configSequence = 0, pendingSaves = {};
+  function configTarget(key) { return document.getElementById(key === 'schedule' ? 'schedule-feedback' : 'cfg-'+key); }
+  function showConfigFeedback(el, message, ok) {
+    if (!el) return;
+    var fb = el.id === 'schedule-feedback' ? el : el.parentElement.querySelector('.config-fb');
+    if (!fb) { fb=document.createElement('span'); fb.className='config-fb'; fb.setAttribute('role','status'); el.parentElement.appendChild(fb); }
+    fb.textContent=message; fb.classList.toggle('error',ok===false);
   }
-
-  // Track initial values for recalibration warnings
-  var _initCalDropsRevs = null;
-  var _initSampleCalRevs = null;
-
+  function markEdited(el) {
+    el._uiDirty=true; el._revision=(el._revision||0)+1;
+    if(el.id==='cfg-sample_cal_revs' && Number(el.value)!==_initSampleCalRevs){sampleCalibrationNeedsRun=true;showConfigFeedback(el,'Not saved — run sample calibration again after changing revolutions.',false);}
+    else showConfigFeedback(el,'Not saved yet');
+  }
+  function submitConfig(key) {
+    var el=configTarget(key); if (!el || el.readOnly) return;
+    if(key==='sample_cal_vol' && (sampleCalibrationNeedsRun || configTarget('sample_cal_revs')._uiDirty)){showConfigFeedback(el,'Not saved — run sample calibration again with the saved revolutions.',false);return;}
+    if (!el.checkValidity() || (el.type==='number' && !Number.isFinite(el.valueAsNumber))) {
+      showConfigFeedback(el,'Not saved — '+(el.validationMessage || 'Enter a number.'),false); return;
+    }
+    if (!wsOk || !stateReady || deviceBusy) { showConfigFeedback(el,'Not saved — '+(!wsOk ? 'disconnected.' : 'device busy or synchronizing.'),false); return; }
+    var value=el.type==='number' ? el.valueAsNumber : el.tagName==='SELECT' ? Number(el.value) : el.value;
+    if (key==='mqtt_pass' && value==='********') return;
+    var id=++configSequence;
+    if (pendingSaves[key]) clearTimeout(pendingSaves[key].timer);
+    var pending={id:id,revision:el._revision||0}; pendingSaves[key]=pending;
+    el._uiDirty=true;
+    if (!send({type:'config',key:key,value:value,requestId:id})) { delete pendingSaves[key];showConfigFeedback(el,'Not saved — disconnected.',false);return; }
+    showConfigFeedback(el,'Saving…');
+    if(key==='hcl_volume')document.getElementById('cancel-hcl').textContent='Close editor';
+    pending.timer=setTimeout(function(){if(pendingSaves[key]===pending)showConfigFeedback(el,'Save not confirmed — reconnect or retry.',false);},10000);
+  }
+  function handleConfigResult(d) {
+    var pending=pendingSaves[d.key],el=configTarget(d.key);
+    if (!pending || d.requestId!==pending.id || !el) return;
+    clearTimeout(pending.timer); delete pendingSaves[d.key];
+    if ((el._revision||0)!==pending.revision) return;
+    if (d.ok) {
+      el._uiDirty=false;
+      if (d.value!==undefined && d.key!=='mqtt_pass') el.value=d.value;
+      var note=d.rebootRequired ? 'Saved — restart required' : 'Saved';
+      if(d.key==='sample_cal_revs'){_initSampleCalRevs=Number(d.value);if(sampleCalibrationNeedsRun)note+=' — run sample calibration again before saving collected volume.';}
+      if(d.key==='device_name')note+=' · after restart: http://'+el.value+'.local';
+      showConfigFeedback(el,note,true);
+    } else showConfigFeedback(el,'Not saved — '+(d.reason||'device rejected the value.'),false);
+  }
+  // Active calibration fields are supplied by firmware; measured volumes are drafts.
+  var _initCalDropsRevs = null, _initSampleCalRevs = null;
   function initConfigInputs() {
-    document.querySelectorAll('.config-grid input, .cal-ph-col input').forEach(function(inp) {
-      if (inp.classList.contains('ui-only')) return;
-      inp.addEventListener('change', function() {
-        var key = inp.id.replace('cfg-', '');
-        if (key === 'mqtt_pass' && inp.value === '********') return;
-        var val = (inp.type === 'text' || inp.type === 'password') ? inp.value : parseFloat(inp.value);
-        if (typeof val === 'number' && isNaN(val)) return;
-        if (key === 'cal_drops') return; // Replay units are committed with volume.
-        if (key === 'sample_cal_revs') {
-          if (_initSampleCalRevs !== null && val !== _initSampleCalRevs) {
-            alert('Sample calibration revolutions changed \u2014 please recalibrate the sample pump.');
-            _initSampleCalRevs = val;
-          }
-        }
-        send({ type: 'config', key: key, value: val });
+    document.querySelectorAll('[id^="cfg-"]').forEach(function(el) {
+      if(el.readOnly)return;
+      if(el.type==='number'||el.id==='cfg-device_name')el.required=true;
+      el.addEventListener('input',function(){markEdited(el);});
+      el.addEventListener('change',function(){
+        if(!el._uiDirty)markEdited(el);
+        if(!el.hasAttribute('data-explicit-save'))submitConfig(el.id.slice(4));
       });
     });
-    document.querySelectorAll('.config-grid select').forEach(function(sel) {
-      sel.addEventListener('change', function() {
-        var key = sel.id.replace('cfg-', '');
-        var val = parseInt(sel.value);
-        if (isNaN(val)) return;
-        send({ type: 'config', key: key, value: val });
-      });
-    });
+    document.querySelectorAll('[data-save-config]').forEach(function(b){b.addEventListener('click',function(){submitConfig(b.dataset.saveConfig);});});
   }
 
   // --- Schedule (dynamic add/remove) ---
-  var currentSlots = [];
+  var currentSlots = [], scheduleDirty=false, scheduleRevision=0, pendingSchedule=null;
   var currentSchedMode = 0; // 0=custom, 1=interval
   var currentIntervalHours = 6;
   var currentAnchorTime = 360; // minutes from midnight
@@ -1487,7 +1436,8 @@
 
       var inp = document.createElement('input');
       inp.type = 'time';
-      inp.value = minsToTime(currentSlots[i]);
+      inp.value = currentSlots[i] === null ? '' : minsToTime(currentSlots[i]);
+      inp.setAttribute('aria-label','Measurement time '+(i+1));
       inp.dataset.idx = i;
       inp.addEventListener('change', onSchedChange);
 
@@ -1495,6 +1445,7 @@
       rmBtn.className = 'sched-rm';
       rmBtn.textContent = '\u00d7';
       rmBtn.title = 'Remove';
+      rmBtn.setAttribute('aria-label','Remove measurement time '+(i+1));
       rmBtn.dataset.idx = i;
       rmBtn.addEventListener('click', onSchedRemove);
 
@@ -1506,9 +1457,11 @@
     // Add button (if under max)
     var addBtn = document.getElementById('sched-add');
     if (addBtn) addBtn.style.display = (currentSlots.length < MAX_SCHEDULES) ? '' : 'none';
+    applyControlState();
   }
 
   function updateScheduleInputs(slots) {
+    if (scheduleDirty) return;
     // Same slot count: update values in-place (preserves DOM, keeps pickers open)
     var inputs = document.querySelectorAll('#sched-grid input[type=time]');
     if (inputs.length === slots.length) {
@@ -1541,7 +1494,8 @@
 
   function onSchedAdd() {
     if (currentSlots.length >= MAX_SCHEDULES) return;
-    currentSlots.push(0);
+    currentSlots.push(null);
+    scheduleDirty=true; scheduleRevision++;
     renderScheduleInputs();
     sendSchedule();
     // Focus the new input
@@ -1549,20 +1503,32 @@
     if (inputs.length > 0) inputs[inputs.length - 1].focus();
   }
 
-  function sendSchedule() {
-    schedLocalUntil = Date.now() + 3000;
-    send({ type: 'schedule', mode: currentSchedMode, slots: currentSlots });
-  }
-
+  function sendSchedule() { sendScheduleMode(); }
   function sendScheduleMode() {
-    schedLocalUntil = Date.now() + 3000;
-    send({
-      type: 'schedule',
-      mode: currentSchedMode,
-      intervalHours: currentIntervalHours,
-      anchorTime: currentAnchorTime,
-      slots: currentSlots
-    });
+    scheduleDirty=true; scheduleRevision++;
+    var el=configTarget('schedule');
+    if (currentSchedMode===0 && currentSlots.some(function(t){return !Number.isInteger(t)||t<0||t>1439;})) {
+      showConfigFeedback(el,'Not saved — choose a time for every slot.',false); return;
+    }
+    if(currentSchedMode===1 && (!Number.isInteger(currentAnchorTime) || [1,2,3,4,6,8,12,24].indexOf(currentIntervalHours)<0)) {
+      showConfigFeedback(el,'Not saved — choose a valid interval and anchor time.',false);return;
+    }
+    if (!wsOk || !stateReady || deviceBusy) { showConfigFeedback(el,'Not saved — device unavailable.',false);return; }
+    var id=++configSequence;
+    pendingSchedule={id:id,revision:scheduleRevision};
+    var request={type:'schedule',requestId:id,mode:currentSchedMode};
+    if(currentSchedMode===0)request.slots=currentSlots;
+    if(currentSchedMode===1){request.intervalHours=currentIntervalHours;request.anchorTime=currentAnchorTime;}
+    send(request);
+    showConfigFeedback(el,'Saving…');
+    setTimeout(function(){if(pendingSchedule && pendingSchedule.id===id)showConfigFeedback(el,'Save not confirmed — retry.',false);},10000);
+  }
+  function handleScheduleResult(d) {
+    if (!pendingSchedule || pendingSchedule.id!==d.requestId) return;
+    var revision=pendingSchedule.revision; pendingSchedule=null;
+    if(revision!==scheduleRevision)return;
+    if(d.ok)scheduleDirty=false;
+    showConfigFeedback(configTarget('schedule'),d.ok?'Saved':'Not saved — '+(d.reason||'device rejected schedule.'),d.ok);
   }
 
   function setSchedModeUI(mode) {
@@ -1629,14 +1595,14 @@
 
   function setInput(id, val) {
     var el = document.getElementById(id);
-    if (el && document.activeElement !== el && val !== undefined) {
+    if (el && !el._uiDirty && document.activeElement !== el && val !== undefined) {
       el.value = val;
     }
   }
 
   function setDot(name, on) {
     var el = document.getElementById('ind-' + name);
-    if (el) { el.className = 'si' + (on ? ' on' : ''); }
+    if (el) { el.className = 'si' + (on ? ' on' : ''); el.setAttribute('aria-label',(el.title||name)+': '+(on?'connected / ready':'unavailable')); }
   }
 
   function fmtUptime(sec) {
@@ -1659,7 +1625,7 @@
   }
 
   function timeToMins(t) {
-    if (!t) return 0;
+    if (!/^\d{2}:\d{2}$/.test(t)) return null;
     var parts = t.split(':');
     return parseInt(parts[0]) * 60 + parseInt(parts[1]);
   }
@@ -1680,6 +1646,7 @@
       if (b) { b.disabled = false; b.textContent = b.getAttribute('data-label'); b.style.background = ''; }
     });
     motorDiagRunning = null;
+    applyControlState();
 
     if (!results) return;
     var lines = [];
@@ -1694,37 +1661,7 @@
     try { localStorage.setItem('motorDiagResult', JSON.stringify(d)); } catch(e) {}
   }
 
-  function initMotorDiag() {
-    var diagBtns = ['btn-motor-diag-sample', 'btn-motor-diag-titrate'];
-    diagBtns.forEach(function(id) {
-      var btn = document.getElementById(id);
-      if (!btn) return;
-      btn.setAttribute('data-label', btn.textContent);
-      btn.addEventListener('click', function() {
-        if (motorDiagRunning) {
-          // Abort
-          send({ type: 'cmd', cmd: 'abort' });
-          return;
-        }
-        var prog = document.getElementById('motor-diag-progress');
-        var results = document.getElementById('motor-diag-results');
-        if (prog) { prog.textContent = 'Starting ramp test...'; prog.style.display = 'block'; }
-        if (results) results.style.display = 'none';
-        motorDiagRunning = id;
-        // Disable other buttons, turn this one into Abort
-        diagBtns.forEach(function(bid) {
-          var b = document.getElementById(bid);
-          if (!b) return;
-          if (bid === id) {
-            b.textContent = 'Abort';
-            b.style.background = 'var(--red, #ff453a)';
-          } else {
-            b.disabled = true;
-          }
-        });
-      });
-    });
-  }
+  function initMotorDiag() { /* Commands are owned by initButtons; state confirms active operation. */ }
 
   function showHWDiagDone() {
     if (hwDiagTimer) { clearTimeout(hwDiagTimer); hwDiagTimer = null; }
@@ -1733,7 +1670,7 @@
     var btn = document.getElementById('btn-hw-diag');
     if (status) status.style.display = 'none';
     if (results) results.style.display = 'block';
-    if (btn) btn.disabled = false;
+    applyControlState();
 
     // Fetch the report to show a summary
     fetch('/api/hwdiag').then(function(r) { return r.json(); }).then(function(d) {
@@ -1837,27 +1774,19 @@
   function resetHWDiagUI() {
     var btn = document.getElementById('btn-hw-diag');
     var status = document.getElementById('hw-diag-status');
-    if (btn) btn.disabled = false;
+    applyControlState();
     if (status) status.style.display = 'none';
     if (hwDiagTimer) { clearTimeout(hwDiagTimer); hwDiagTimer = null; }
   }
 
-  function initHWDiag() {
-    var btn = document.getElementById('btn-hw-diag');
-    if (btn) {
-      btn.addEventListener('click', function() {
-        var status = document.getElementById('hw-diag-status');
-        var results = document.getElementById('hw-diag-results');
-        if (status) status.style.display = 'block';
-        if (results) results.style.display = 'none';
-        btn.disabled = true;
-        try { localStorage.removeItem('hwDiagDone'); } catch(e) {}
-        // Safety timeout: re-enable after 3 minutes if no response
-        if (hwDiagTimer) clearTimeout(hwDiagTimer);
-        hwDiagTimer = setTimeout(resetHWDiagUI, 180000);
-      });
-    }
+  function startHWDiagUI() {
+    var status = document.getElementById('hw-diag-status');
+    var results = document.getElementById('hw-diag-results');
+    if (status) status.style.display = 'block';
+    if (results) results.style.display = 'none';
+    try { localStorage.removeItem('hwDiagDone'); } catch(e) {}
   }
+  function initHWDiag() {}
 
   function restoreDiagResults() {
     // Restore motor diagnostics
@@ -1951,10 +1880,23 @@
   // ============================================================
   // ===== Page navigation (Overview / History / Setup / System) =====
   // ============================================================
+  function initKeyboardTabs() {
+    document.querySelectorAll('[role="tablist"]').forEach(function(list) {
+      var tabs=Array.from(list.querySelectorAll('[role="tab"]'));
+      tabs.forEach(function(tab,i) {
+        var active=tab.classList.contains('active');tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;
+        tab.addEventListener('keydown',function(e){
+          var next=e.key==='Home'?0:e.key==='End'?tabs.length-1:e.key==='ArrowRight'?(i+1)%tabs.length:e.key==='ArrowLeft'?(i+tabs.length-1)%tabs.length:-1;
+          if(next<0)return;e.preventDefault();tabs[next].click();tabs[next].focus();
+        });
+      });
+    });
+  }
+
   function initPageNav() {
     var tabs = document.querySelectorAll('.page-tab[data-page]');
     function activate(page) {
-      tabs.forEach(function(t) { t.classList.toggle('active', t.getAttribute('data-page') === page); });
+      tabs.forEach(function(t) { var selected=t.getAttribute('data-page')===page; t.classList.toggle('active',selected); t.setAttribute('aria-selected',String(selected));t.tabIndex=selected?0:-1; });
       document.querySelectorAll('.page-section').forEach(function(s) {
         s.classList.toggle('active', s.getAttribute('data-page') === page);
       });
@@ -1980,11 +1922,11 @@
     });
     // Initial page from hash, or default to overview
     var initial = (location.hash || '').replace('#', '');
-    if (!initial || !document.querySelector('[data-page="' + initial + '"]')) initial = 'overview';
+    if (['overview','history','setup','system'].indexOf(initial)<0) initial = 'overview';
     activate(initial);
     window.addEventListener('hashchange', function() {
       var p = (location.hash || '').replace('#', '') || 'overview';
-      if (document.querySelector('[data-page="' + p + '"]')) activate(p);
+      if (['overview','history','setup','system'].indexOf(p)>=0) activate(p);
     });
 
     // Tap the time in the "Next measurement" card → Setup → Schedule accordion.
@@ -2009,63 +1951,14 @@
   // Tap HCl card → inline edit the volume (replaces #val-hcl span with a number input).
   // Skips if the tap landed on a button (Fill) so the action button keeps its own behavior.
   function initHclEdit() {
-    var card = document.getElementById('hcl-card');
-    if (!card) return;
-    var editing = false;
-
-    function startEdit() {
-      if (editing) return;
-      var span = document.getElementById('val-hcl');
-      if (!span) return;
-      editing = true;
-      var current = parseFloat(span.textContent.replace(/[^\d.\-]/g, '')) || 0;
-      var input = document.createElement('input');
-      input.type = 'number';
-      input.inputMode = 'decimal';
-      input.min = '0';
-      input.max = '20000';
-      input.step = '1';
-      input.value = current;
-      input.id = 'val-hcl';  // preserve id so subsequent state updates still find it (after restore)
-      input.style.cssText = 'width:5.5em;font:inherit;color:inherit;background:var(--card-elevated);' +
-        'border:1px solid var(--accent);border-radius:6px;padding:2px 6px;text-align:right;';
-      span.parentNode.replaceChild(input, span);
-      input.focus();
-      input.select();
-
-      function finish(save) {
-        if (!editing) return;
-        editing = false;
-        var newSpan = document.createElement('span');
-        newSpan.id = 'val-hcl';
-        var val = parseFloat(input.value);
-        if (save && !isNaN(val) && val >= 0 && val <= 20000) {
-          newSpan.textContent = Math.round(val);
-          send({ type: 'config', key: 'hcl_volume', value: val });
-        } else {
-          newSpan.textContent = Math.round(current);  // revert
-        }
-        input.parentNode.replaceChild(newSpan, input);
-      }
-
-      input.addEventListener('blur', function() { finish(true); });
-      input.addEventListener('keydown', function(e) {
-        if (e.key === 'Enter')   { e.preventDefault(); finish(true); }
-        else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
-      });
-    }
-
-    card.addEventListener('click', function(e) {
-      // Don't start edit when the user tapped the Fill button or its descendants.
-      if (e.target.closest('.cmd-btn')) return;
-      // Don't restart edit if we're already inside the input.
-      if (e.target.tagName === 'INPUT') return;
-      startEdit();
-    });
-    card.addEventListener('keydown', function(e) {
-      if (editing) return;
-      if (e.target !== card) return;  // only when card itself is focused, not the inner button
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); startEdit(); }
+    var edit=document.getElementById('edit-hcl'),panel=document.getElementById('hcl-editor'),input=document.getElementById('cfg-hcl_volume');
+    edit.addEventListener('click',function(){panel.hidden=!panel.hidden;if(!panel.hidden)input.focus();});
+    document.getElementById('cancel-hcl').addEventListener('click',function(){
+      if(pendingSaves.hcl_volume){clearTimeout(pendingSaves.hcl_volume.timer);delete pendingSaves.hcl_volume;}
+      input._uiDirty=false;input._revision=(input._revision||0)+1;
+      input.value=Number.isFinite(hclDeviceValue)?hclDeviceValue:'';
+      showConfigFeedback(input,'Current device value. A previously sent save may still apply.');
+      document.getElementById('cancel-hcl').textContent='Cancel';panel.hidden=true;
     });
   }
 
@@ -2184,7 +2077,13 @@
     setText(maxId, mx.toFixed(decimals));
   }
   function renderHeroKhSpark() {
-    if (!sparkKhChart || !sparkKhData || sparkKhData.length < 2) return;
+    if (!sparkKhChart) return;
+    if (!sparkKhData || sparkKhData.length < 2) {
+      sparkKhChart.data.datasets[0].data=(sparkKhData||[]).map(function(p){return{x:p[0],y:p[1]};});
+      sparkKhChart.data.datasets[1].data=[];sparkKhChart.update('none');
+      setText('spark-kh-min',sparkKhData && sparkKhData.length?sparkKhData[0][1].toFixed(1):'--');
+      setText('spark-kh-max',sparkKhData && sparkKhData.length?sparkKhData[0][1].toFixed(1):'--');return;
+    }
     var window = lastNDays(sparkKhData, 7);
     if (window.length < 2) window = sparkKhData;
     var smoothed = smoothSeries(window);
@@ -2204,7 +2103,12 @@
     setSparkRange('spark-kh-min', 'spark-kh-max', smoothed, 1);
   }
   function renderHeroPhSpark() {
-    if (!sparkPhChart || !sparkPhData || sparkPhData.length < 2) return;
+    if (!sparkPhChart) return;
+    if (!sparkPhData || sparkPhData.length < 2) {
+      sparkPhChart.data.datasets[0].data=(sparkPhData||[]).map(function(p){return{x:p[0],y:p[1]};});sparkPhChart.update('none');
+      setText('spark-ph-min',sparkPhData && sparkPhData.length?sparkPhData[0][1].toFixed(2):'--');
+      setText('spark-ph-max',sparkPhData && sparkPhData.length?sparkPhData[0][1].toFixed(2):'--');return;
+    }
     var window = lastNDays(sparkPhData, 7);
     if (window.length < 2) window = sparkPhData;
     var smoothed = smoothSeries(window);
@@ -2282,6 +2186,7 @@
     initKHLayers();
     initTabs();
     initPageNav();
+    initKeyboardTabs();
     initLiveBanner();
     initButtons();
     initConfigInputs();
@@ -2311,6 +2216,8 @@
     initHWDiag();
     restoreDiagResults();
     initOTAUpload();
+    applyControlState();
+    setInterval(updateFreshness,30000);
     connect();
   }
 
