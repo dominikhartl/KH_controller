@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#000000">
   <title>KH Controller</title>
-  <link rel="stylesheet" href="style.css?v=9">
+  <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
   <header>
@@ -287,7 +287,7 @@
     </details>
 
     <details class="acc" data-acc="measurement-settings"><summary><span class="acc-title">Measurement settings</span></summary><div class="acc-body"><p id="measurement-setup-summary">Loading measurement setup…</p><h4>Titration</h4><div class="config-grid">
-          <label>Acid dose per step (µL)<input type="number" id="cfg-drop_ul" step="1" min="5" max="200"></label>
+          <label>Acid dose per step (ul)<input type="number" id="cfg-drop_ul" step="1" min="5" max="200"></label>
           <label>Mixing time (ms)<input type="number" id="cfg-mix_delay" step="100" min="500" max="10000"></label>
 </div>
 <p>Measurement range: up to 12 dKH. Calculated acid limit: <strong id="calculated-acid-limit">—</strong> (includes endpoint completion allowance).</p>
@@ -309,7 +309,7 @@
             </select>
           </label>
           <label>Min Start pH<input type="number" id="cfg-min_start_ph" step="0.1" min="6.0" max="9.0"></label>
-          <label>Fast Phase pH<input type="number" id="cfg-fast_ph" step="0.1" min="4.0" max="7.0"></label>
+          <label>Fast Phase pH<input type="number" id="cfg-fast_ph" step="0.1" min="5.0" max="7.0"></label>
           <label>Stabilization Timeout (ms)<input type="number" id="cfg-stab_timeout" step="100" min="500" max="5000"></label>
           <label>Gran Readings / Step<input type="number" id="cfg-gran_readings" step="1" min="3" max="50"></label>
           <label>Min R² Cutoff<input type="number" id="cfg-gran_min_r2" step="0.001" min="0.990" max="1.000"></label>
@@ -337,10 +337,10 @@
         <h4>Pumps</h4>
         <div class="config-grid">
           <label>Sample Pump RPM<input type="number" id="cfg-sample_pump_rpm" step="5" min="20" max="250"></label>
-          <label>Fill detach bursts (×50 uL)<input type="number" id="cfg-fill_brst_n" step="1" min="0" max="30"></label>
+          <label>Fill detach bursts (×50 ul)<input type="number" id="cfg-fill_brst_n" step="1" min="0" max="30"></label>
           <label>Fill flush pulses (×1 mL)<input type="number" id="cfg-fill_pls_n" step="1" min="0" max="20"></label>
           <label>Fast Phase RPM<input type="number" id="cfg-fast_phase_rpm" step="5" min="10" max="150"></label>
-          <label>Fast Step Size (uL)<input type="number" id="cfg-fast_step_ul" step="10" min="50" max="2000"></label>
+          <label>Fast Step Size (ul)<input type="number" id="cfg-fast_step_ul" step="10" min="50" max="2000"></label>
           <label>Gran Burst RPM<input type="number" id="cfg-gran_burst_rpm" step="5" min="80" max="250"></label>
           <label>Gran Burst Accel (steps/s²)<input type="number" id="cfg-gran_burst_accel" step="10000" min="50000" max="500000"></label>
         </div>
@@ -484,6 +484,6 @@
 
   <script src="chart.min.js?v=3"></script>
   <script src="activity-log.js?v=1"></script>
-  <script src="app.js?v=65"></script>
+  <script src="app.js?v=66"></script>
 </body>
 </html>

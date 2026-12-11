@@ -6,7 +6,8 @@
 
 class Scheduler {
 public:
-  typedef void (*MeasurementCallback)();
+  // Return false when busy so a due slot can retry within its time window.
+  typedef bool (*MeasurementCallback)();
 
   void begin();
   void loop();

@@ -85,24 +85,27 @@ void Scheduler::loop() {
       if (!alreadyRanToday[i] &&
           currentMinutes >= slots[i] &&
           currentMinutes < slots[i] + 2) {
-        alreadyRanToday[i] = true;
         // Deduplication: skip if last measurement was less than 5 minutes ago
         if (millis() - lastMeasurementTime < 300000 && lastMeasurementTime > 0) {
+          alreadyRanToday[i] = true;
           Serial.printf("Skipping schedule slot %d — last measurement was <5min ago\n", i);
           continue;
         }
         Serial.printf("Scheduled measurement %d triggered at %02d:%02d\n",
                        i, timeinfo.tm_hour, timeinfo.tm_min);
-        lastMeasurementTime = millis();
-        callback();
+        const unsigned long startedAt = millis();
+        if (callback()) {
+          alreadyRanToday[i] = true;
+          lastMeasurementTime = startedAt;
+        }
       }
     }
   } else if (configStore.getScheduleMode() != 2) {
     // Fallback: interval-based (skip if scheduling disabled)
     if (millis() - lastMeasurementTime >= FALLBACK_INTERVAL_MS) {
       Serial.println("Fallback interval measurement triggered");
-      lastMeasurementTime = millis();
-      callback();
+      const unsigned long startedAt = millis();
+      if (callback()) lastMeasurementTime = startedAt;
     }
   }
 }

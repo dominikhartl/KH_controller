@@ -9,7 +9,7 @@ inline bool validUIConfigNumber(const char* key, double value) {
   static const Range ranges[] = {
     {"titration_vol",1,100,false},{"correction_factor",.5,2,false},
     {"hcl_molarity",.001,1,false},{"hcl_volume",0,20000,false},
-    {"fast_ph",4,7,false},{"endpoint_method",0,1,true},{"min_start_ph",6,9,false},
+    {"fast_ph",5,7,false},{"endpoint_method",0,1,true},{"min_start_ph",6,9,false},
     {"stab_timeout",500,5000,true},{"mix_delay",500,10000,true},
     {"gran_min_r2",.990,1,false},{"num_washes",1,5,true},{"scavenge",0,1,true},
     {"drop_ul",5,200,false},{"gran_readings",3,50,true},

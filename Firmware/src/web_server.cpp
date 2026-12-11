@@ -24,6 +24,7 @@
 #include <atomic>
 #include <memory>
 #include <cstdlib>
+
 #include "storage_policy.h"
 
 static int diagFloat(char* buf, size_t len, float val, int dec);
@@ -79,8 +80,11 @@ void safeTextAll(const char* msg) { safeTextAll(msg, strlen(msg)); }
 // Thread-safety: WS_EVT_CONNECT fires on Core 0 (AsyncTCP task).
 // broadcastState/sendMesData/sendLogData/sendGranData must only run on Core 1 (loopTask)
 // to avoid racing on static buffers, NVS reads, and ws.textAll().
-// On connect, we store the client ID and let loop() handle the data sending.
-static std::atomic<uint32_t> pendingWSClientId{0};
+// On connect, queue IDs so simultaneous clients each receive retained data.
+static constexpr unsigned WS_INIT_QUEUE_SIZE = 16;
+static uint32_t pendingWSClients[WS_INIT_QUEUE_SIZE];
+static std::atomic<unsigned> pendingWSHead{0};
+static std::atomic<unsigned> pendingWSTail{0};
 // Config changes from the web UI (Core 0) set this flag instead of calling broadcastState directly.
 static std::atomic<bool> stateDirty{false};
 
@@ -323,7 +327,16 @@ void onWebSocketEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
     case WS_EVT_CONNECT:
       // Defer data sending to loopTask (Core 1) — calling broadcastState/sendMesData
       // from the AsyncTCP task (Core 0) races on static buffers and ws.textAll()
-      pendingWSClientId.store(client->id(), std::memory_order_release);
+      {
+        unsigned head = pendingWSHead.load(std::memory_order_relaxed);
+        unsigned next = (head + 1) % WS_INIT_QUEUE_SIZE;
+        if (next == pendingWSTail.load(std::memory_order_acquire)) {
+          client->close(); // Let the browser reconnect instead of leaving it uninitialized.
+        } else {
+          pendingWSClients[head] = client->id();
+          pendingWSHead.store(next, std::memory_order_release);
+        }
+      }
       break;
     case WS_EVT_DISCONNECT:
       break;
@@ -412,6 +425,7 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
       uint32_t ts; int n, elapsedSec;
       float mean, sd, vmin, vmax;
       if (sscanf(line, "%u,%d,%f,%f,%f,%f,%d", &ts, &n, &mean, &sd, &vmin, &vmax, &elapsedSec) != 7) continue;
+      if (ts < cutoff) continue;
       if (dataArr.size() >= 150) dataArr.remove(0);
       JsonArray pt = dataArr.add<JsonArray>();
       pt.add(ts); pt.add(n); pt.add(mean); pt.add(sd); pt.add(vmin); pt.add(vmax); pt.add(elapsedSec);
@@ -459,8 +473,10 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
 // Called from loop() on Core 1 only — sends initial state to newly connected WebSocket clients
 // and processes deferred broadcastState requests from config handlers.
 void handlePendingWSClient() {
-  uint32_t id = pendingWSClientId.exchange(0, std::memory_order_acquire);
-  if (id != 0) {
+  while (pendingWSTail.load(std::memory_order_relaxed) != pendingWSHead.load(std::memory_order_acquire)) {
+    unsigned tail = pendingWSTail.load(std::memory_order_relaxed);
+    uint32_t id = pendingWSClients[tail];
+    pendingWSTail.store((tail + 1) % WS_INIT_QUEUE_SIZE, std::memory_order_release);
     AsyncWebSocketClient* c = ws.client(id);
     if (c && c->status() == WS_CONNECTED) {
       broadcastState();
@@ -607,7 +623,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       else if (strcmp(key, "hcl_molarity") == 0 && value > 0 && value <= 1) configStore.setHClMolarity(value);
       else if (strcmp(key, "hcl_volume") == 0 && value >= 0) { configStore.setHClVolume(value); cachedHClVol = value; }
       else if (strcmp(key, "cal_drops") == 0) saved = false; // unit count belongs to the staged replay
-      else if (strcmp(key, "fast_ph") == 0 && value >= 4.0f && value <= 7.0f) configStore.setFastTitrationPH(value);
+      else if (strcmp(key, "fast_ph") == 0 && value >= GRAN_REGION_PH && value <= 7.0f) configStore.setFastTitrationPH(value);
       else if (strcmp(key, "endpoint_method") == 0) configStore.setEndpointMethod((uint8_t)value);
       else if (strcmp(key, "min_start_ph") == 0 && value >= 6.0f && value <= 9.0f) configStore.setMinStartPH(value);
       else if (strcmp(key, "stab_timeout") == 0) {
@@ -634,12 +650,15 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       }
       else if (strcmp(key, "sample_cal_vol") == 0 && value > 0.1f) {
         // User entered measured volume from sample pump calibration
-        int calRevs = configStore.getSampleCalRevolutions();
+        int calRevs = configStore.getPendingSampleCalRevolutions();
         float oldRPM = configStore.getSampleCalRevsPerML();
         float oldVol = (oldRPM > 0) ? (float)calRevs / oldRPM : 0;
         float revsPerML = (float)calRevs / value;
-        if(revsPerML < .5f || revsPerML > 100.f){sendConfigResult(key,false);return;}
-        configStore.setSampleCalRevsPerML(revsPerML);
+        if (!configStore.savePendingSampleCalibration(value)) {
+          publishError("Run sample calibration successfully before saving its measured volume");
+          sendConfigResult(key, false);
+          return;
+        }
         char buf[96];
         snprintf(buf, sizeof(buf), "Sample pump: %.2f revs/mL (%.1f -> %.1f mL @ %d revs)",
                  revsPerML, oldVol, value, calRevs);
@@ -1123,6 +1142,7 @@ void broadcastState() {
   cfg["sample_pump_rpm"] = configStore.getSamplePumpRPM();
   cfg["sample_cal_revs_per_ml"] = configStore.getSampleCalRevsPerML();
   cfg["sample_cal_revs"] = configStore.getSampleCalRevolutions();
+  cfg["pending_sample_revs"] = configStore.getPendingSampleCalRevolutions();
   { float rpm = configStore.getSampleCalRevsPerML();
     int calRevs = configStore.getSampleCalRevolutions();
     cfg["sample_cal_vol"] = (rpm > 0) ? (float)calRevs / rpm : 0;
@@ -1874,14 +1894,33 @@ void setupWebServer() {
   server.on("/api/export.csv", HTTP_GET, [](AsyncWebServerRequest* request) {
     // Collect entries keyed by timestamp
     struct Row { float kh; float ph; float r2; float eqML; float epPH; int method; float confidence; float khGran; float khEndpoint; float probeNoiseMv; int phReversals; float khCI; bool hasGran; };
-    static const int MAX_ROWS = 200;
-    static uint32_t timestamps[200];
-    static Row rows[200];
-    int nRows = 0;
+    // Keep export memory bounded and leave space for the network stack.
+    // 512 rows covers hourly measurements over the ten-day retention window.
+    static constexpr int MAX_EXPORT_ROWS = 512;
+    struct ExportData {
+      uint32_t timestamps[MAX_EXPORT_ROWS];
+      Row rows[MAX_EXPORT_ROWS];
+      int nRows;
+      int nextRow;
+      bool headerSent;
+      char pending[1024];
+      size_t pendingSize;
+      size_t pendingOffset;
+    };
+    if (ESP.getFreeHeap() < sizeof(ExportData) + HEAP_CRITICAL_THRESHOLD) {
+      request->send(503, "text/plain", "Not enough memory to export history; retry when idle.");
+      return;
+    }
+    auto* rawExport = static_cast<ExportData*>(calloc(1, sizeof(ExportData)));
+    if (!rawExport) { request->send(503, "text/plain", "Not enough memory to export history."); return; }
+    std::shared_ptr<ExportData> data(rawExport, free);
+    auto& timestamps = data->timestamps;
+    auto& rows = data->rows;
+    int& nRows = data->nRows;
 
     auto findOrAdd = [&](uint32_t ts) -> int {
       for (int i = 0; i < nRows; i++) { if (timestamps[i] == ts) return i; }
-      if (nRows >= MAX_ROWS) return -1;
+      if (nRows == MAX_EXPORT_ROWS) return -1;
       timestamps[nRows] = ts;
       rows[nRows] = {NAN, NAN, NAN, NAN, NAN, -1, NAN, NAN, NAN, NAN, -1, NAN, false};
       return nRows++;
@@ -1897,6 +1936,11 @@ void setupWebServer() {
         uint32_t ts; float val;
         if (sscanf(csvLine, "%u,%f", &ts, &val) != 2) continue;
         int idx = findOrAdd(ts);
+        if (idx < 0) {
+          f.close();
+          request->send(503, "text/plain", "History exceeds export capacity; download the raw history files instead.");
+          return;
+        }
         if (idx >= 0) rows[idx].kh = val;
       }
       if (f) f.close();
@@ -1910,6 +1954,11 @@ void setupWebServer() {
         uint32_t ts; float val;
         if (sscanf(csvLine, "%u,%f", &ts, &val) != 2) continue;
         int idx = findOrAdd(ts);
+        if (idx < 0) {
+          f.close();
+          request->send(503, "text/plain", "History exceeds export capacity; download the raw history files instead.");
+          return;
+        }
         if (idx >= 0) rows[idx].ph = val;
       }
       if (f) f.close();
@@ -1929,6 +1978,11 @@ void setupWebServer() {
                             &noiseMv, &reversals, &dropUL, &titRPM, &ci);
         if (parsed < 4) continue;
         int idx = findOrAdd(ts);
+        if (idx < 0) {
+          f.close();
+          request->send(503, "text/plain", "History exceeds export capacity; download the raw history files instead.");
+          return;
+        }
         if (idx >= 0) {
           rows[idx].r2 = r2;
           rows[idx].eqML = eqML;
@@ -1954,38 +2008,56 @@ void setupWebServer() {
       }
     }
 
-    // Stream response
-    String csv;
-    csv.reserve(nRows * 80 + 80);
-    // kh_fit_ci is the regression-fit CI only — run-to-run scatter (volumetrics)
-    // is larger; see precision.csv for the measured SD. The Gran window per
-    // run is in gran.csv (columns 16/17), not merged here (DRAM budget).
-    csv += "timestamp,datetime,kh,ph,r2,eq_ml,endpoint_ph,method,confidence,kh_gran,kh_endpoint,probe_noise_mv,ph_reversals,kh_fit_ci\n";
-    for (int i = 0; i < nRows; i++) {
-      time_t t = (time_t)timestamps[i];
-      struct tm tm;
-      localtime_r(&t, &tm);
-      char dt[20];
-      strftime(dt, sizeof(dt), "%Y-%m-%d %H:%M", &tm);
-      csv += String(timestamps[i]) + "," + dt;
-      csv += isnan(rows[i].kh) ? ",": ("," + String(rows[i].kh, 2));
-      csv += isnan(rows[i].ph) ? "," : ("," + String(rows[i].ph, 2));
-      if (rows[i].hasGran) {
-        csv += "," + String(rows[i].r2, 5) + "," + String(rows[i].eqML, 3)
-             + "," + String(rows[i].epPH, 2) + "," + String(rows[i].method);
-        csv += isnan(rows[i].confidence) ? "," : ("," + String(rows[i].confidence, 2));
-        csv += isnan(rows[i].khGran) ? "," : ("," + String(rows[i].khGran, 2));
-        csv += isnan(rows[i].khEndpoint) ? "," : ("," + String(rows[i].khEndpoint, 2));
-        csv += isnan(rows[i].probeNoiseMv) ? "," : ("," + String(rows[i].probeNoiseMv, 2));
-        csv += (rows[i].phReversals >= 0) ? ("," + String(rows[i].phReversals)) : ",";
-        csv += isnan(rows[i].khCI) ? "," : ("," + String(rows[i].khCI, 3));
-      } else {
-        csv += ",,,,,,,,,,";
-      }
-      csv += "\n";
-    }
-
-    AsyncWebServerResponse* resp = request->beginResponse(200, "text/csv", csv);
+    // Format one row at a time; do not allocate a second full CSV copy.
+    AsyncWebServerResponse* resp = request->beginChunkedResponse("text/csv",
+      [data](uint8_t* buffer, size_t maxLen, size_t) -> size_t {
+        size_t written = 0;
+        while (written < maxLen) {
+          if (data->pendingOffset == data->pendingSize) {
+            data->pendingOffset = 0;
+            data->pendingSize = 0;
+            if (!data->headerSent) {
+              data->headerSent = true;
+              // kh_fit_ci describes regression-fit uncertainty only.
+              data->pendingSize = snprintf(data->pending, sizeof(data->pending),
+                "timestamp,datetime,kh,ph,r2,eq_ml,endpoint_ph,method,confidence,kh_gran,kh_endpoint,probe_noise_mv,ph_reversals,kh_fit_ci\n");
+            } else {
+              if (data->nextRow >= data->nRows) break;
+              int i = data->nextRow++;
+              const Row& row = data->rows[i];
+              time_t t = static_cast<time_t>(data->timestamps[i]);
+              struct tm tm;
+              localtime_r(&t, &tm);
+              char dt[20];
+              strftime(dt, sizeof(dt), "%Y-%m-%d %H:%M", &tm);
+              size_t pos = snprintf(data->pending, sizeof(data->pending), "%u,%s", data->timestamps[i], dt);
+              auto appendNumber = [&](float value, int decimals) {
+                pos += isfinite(value)
+                  ? snprintf(data->pending + pos, sizeof(data->pending) - pos, ",%.*f", decimals, value)
+                  : snprintf(data->pending + pos, sizeof(data->pending) - pos, ",");
+              };
+              appendNumber(row.kh, 2); appendNumber(row.ph, 2);
+              if (row.hasGran) {
+                appendNumber(row.r2, 5); appendNumber(row.eqML, 3); appendNumber(row.epPH, 2);
+                pos += snprintf(data->pending + pos, sizeof(data->pending) - pos, ",%d", row.method);
+                appendNumber(row.confidence, 2); appendNumber(row.khGran, 2); appendNumber(row.khEndpoint, 2);
+                appendNumber(row.probeNoiseMv, 2);
+                if (row.phReversals >= 0) pos += snprintf(data->pending + pos, sizeof(data->pending) - pos, ",%d", row.phReversals);
+                else pos += snprintf(data->pending + pos, sizeof(data->pending) - pos, ",");
+                appendNumber(row.khCI, 3);
+              } else pos += snprintf(data->pending + pos, sizeof(data->pending) - pos, ",,,,,,,,,,");
+              pos += snprintf(data->pending + pos, sizeof(data->pending) - pos, "\n");
+              data->pendingSize = pos;
+            }
+          }
+          size_t available = data->pendingSize - data->pendingOffset;
+          size_t take = available < maxLen - written ? available : maxLen - written;
+          memcpy(buffer + written, data->pending + data->pendingOffset, take);
+          data->pendingOffset += take;
+          written += take;
+        }
+        return written;
+      });
     char cdHeader[80];
     time_t now = time(nullptr);
     struct tm tm;
@@ -2475,28 +2547,46 @@ void setupAPWebServer() {
     char mqttSrv[65], mqttUser[33];
     configStore.getMqttServer(mqttSrv, sizeof(mqttSrv));
     configStore.getMqttUsername(mqttUser, sizeof(mqttUser));
-    char buf[256];
-    snprintf(buf, sizeof(buf),
-      "{\"device_name\":\"%s\",\"mqtt_server\":\"%s\",\"mqtt_port\":%d,\"mqtt_user\":\"%s\"}",
-      deviceName, mqttSrv, configStore.getMqttPort(), mqttUser);
-    request->send(200, "application/json", buf);
+    JsonDocument doc;
+    doc["device_name"] = deviceName;
+    doc["mqtt_server"] = mqttSrv;
+    doc["mqtt_port"] = configStore.getMqttPort();
+    doc["mqtt_user"] = mqttUser;
+    auto* response = request->beginResponseStream("application/json");
+    serializeJson(doc, *response);
+    request->send(response);
   });
 
   // Save WiFi + MQTT credentials
   server.on("/api/setup", HTTP_POST, [](AsyncWebServerRequest* request) {},
     NULL,
     [](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {
-      ConfigMutationGuard guard;
-      if (!guard) { request->send(409); return; }
-      // Accumulate body (small JSON, single chunk expected)
-      if (index + len > 512) {
-        request->send(400, "application/json", "{\"ok\":false,\"error\":\"Too large\"}");
+      // ESPAsyncWebServer frees _tempObject on request destruction, including
+      // disconnects; keep this accumulator POD and allocated with calloc.
+      struct SetupBody { size_t received; size_t total; char data[512]; };
+      auto* body = static_cast<SetupBody*>(request->_tempObject);
+      if (total == 0 || total > 512 || index > total || len > total - index) {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid body size\"}");
         return;
       }
-      if (index == 0 && (index + len) == total) {
-        // Complete body in one chunk
+      if (index == 0) {
+        if (body) { request->send(400); return; }
+        body = static_cast<SetupBody*>(calloc(1, sizeof(SetupBody)));
+        if (!body) { request->send(503); return; }
+        body->total = total;
+        request->_tempObject = body;
+      }
+      if (!body || body->total != total || body->received != index) {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid body sequence\"}");
+        return;
+      }
+      memcpy(body->data + index, data, len);
+      body->received += len;
+      if (body->received == total) {
+        ConfigMutationGuard guard;
+        if (!guard) { request->send(409); return; }
         JsonDocument doc;
-        DeserializationError err = deserializeJson(doc, (const char*)data, len);
+        DeserializationError err = deserializeJson(doc, static_cast<const char*>(body->data), body->received);
         if (err) {
           request->send(400, "application/json", "{\"ok\":false,\"error\":\"Invalid JSON\"}");
           return;
@@ -2536,26 +2626,19 @@ void setupAPWebServer() {
       request->send(200, "application/json", "[]");
       return;
     }
-    // Scan complete — build JSON response (static buffer, no heap fragmentation)
-    static char json[1024];
-    int pos = 0;
-    json[pos++] = '[';
-    for (int i = 0; i < n && pos < (int)sizeof(json) - 120; i++) {
-      if (i > 0) json[pos++] = ',';
-      // Escape quotes in SSID
-      char ssid[33];
-      strncpy(ssid, WiFi.SSID(i).c_str(), sizeof(ssid) - 1);
-      ssid[sizeof(ssid) - 1] = '\0';
-      for (char* p = ssid; *p; p++) { if (*p == '"') *p = '\''; }
-      pos += snprintf(json + pos, sizeof(json) - pos,
-        "{\"ssid\":\"%s\",\"rssi\":%d,\"open\":%s}",
-        ssid, WiFi.RSSI(i),
-        WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false");
+    // Scan complete: serialize SSIDs without altering quotes or backslashes.
+    JsonDocument doc;
+    JsonArray networks = doc.to<JsonArray>();
+    for (int i = 0; i < n; i++) {
+      JsonObject network = networks.add<JsonObject>();
+      network["ssid"] = WiFi.SSID(i);
+      network["rssi"] = WiFi.RSSI(i);
+      network["open"] = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
     }
-    json[pos++] = ']';
-    json[pos] = '\0';
     WiFi.scanDelete();
-    request->send(200, "application/json", json);
+    auto* response = request->beginResponseStream("application/json");
+    serializeJson(doc, *response);
+    request->send(response);
   });
 
   // OTA upload also available in AP mode

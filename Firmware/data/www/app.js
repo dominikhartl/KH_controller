@@ -64,7 +64,7 @@
     return false;
   }
 
-  var sampleCalibrationNeedsRun = false, sampleCalibrationRunning = false;
+  var sampleCalibrationNeedsRun = true;
   var hclDeviceValue = null;
   var deviceBusy = false, stateReady = false, activeOperation = '', pendingCommand = '', stopping = false;
   var ezoActiveState = false, ezoCalPoints = 0;
@@ -96,8 +96,7 @@
     if (d.busy !== undefined) deviceBusy = !!d.busy;
     if (d.operation !== undefined) activeOperation = d.operation;
     pendingCommand = '';
-    if(deviceBusy && activeOperation==='cs' && !sampleCalibrationRunning){sampleCalibrationNeedsRun=false;sampleCalibrationRunning=true;}
-    if(!deviceBusy)sampleCalibrationRunning=false;
+    if(deviceBusy && activeOperation==='cs')sampleCalibrationNeedsRun=true;
     if (!deviceBusy) { stopping = false; activeOperation = ''; opActive = false; scheduleBannerHide(); }
     ['btn-motor-diag-sample','btn-motor-diag-titrate'].forEach(function(id, i) {
       var b = document.getElementById(id); if (!b) return;
@@ -414,6 +413,7 @@
         if(_initSampleCalRevs!==null && d.config.sample_cal_revs!==_initSampleCalRevs && configTarget('sample_cal_vol')._uiDirty)sampleCalibrationNeedsRun=true;
         _initSampleCalRevs=d.config.sample_cal_revs;
       }
+      if(d.config.pending_sample_revs!==undefined)sampleCalibrationNeedsRun=!(d.config.pending_sample_revs>0) || (deviceBusy && activeOperation==='cs');
       setInput('cfg-sample_cal_revs', d.config.sample_cal_revs);
       setInput('cfg-fast_ph', d.config.fast_ph);
       setInput('cfg-endpoint_method', d.config.endpoint_method);
@@ -1401,6 +1401,7 @@
       if (d.value!==undefined && d.key!=='mqtt_pass') el.value=d.value;
       var note=d.rebootRequired ? 'Saved — restart required' : 'Saved';
       if(d.key==='sample_cal_revs'){_initSampleCalRevs=Number(d.value);if(sampleCalibrationNeedsRun)note+=' — run sample calibration again before saving collected volume.';}
+      if(d.key==='sample_cal_vol')sampleCalibrationNeedsRun=true;
       if(d.key==='device_name')note+=' · after restart: http://'+el.value+'.local';
       showConfigFeedback(el,note,true);
     } else showConfigFeedback(el,'Not saved — '+(d.reason||'device rejected the value.'),false);

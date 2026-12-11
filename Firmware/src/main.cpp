@@ -1060,6 +1060,7 @@ int runBurstFill(bool &ok) {
 // --- Pump calibration ---
 
 void calibrateSamplePump() {
+  configStore.setPendingSampleCalRevolutions(0);
   broadcastProgress(0);
   float sampRpm = configStore.getSamplePumpRPM();
   int fillRevs = configStore.getSampleCalRevolutions();
@@ -1090,7 +1091,12 @@ void calibrateSamplePump() {
     if (w < numWashes - 1) delay(1000);
   }
   clearMultiWashContext();
-  configStore.setSampleCalTimestamp((uint32_t)time(nullptr));
+  if (isAbortRequested() || hasMotorFault()) {
+    publishError("Sample calibration cancelled; prior calibration preserved");
+    broadcastProgress(100);
+    return;
+  }
+  configStore.setPendingSampleCalRevolutions(fillRevs);
   publishMessage("Sample pump calibration done. Measure dispensed volume and enter in 'Sample Cal Volume (mL)'.");
   broadcastProgress(100);
 }
@@ -1160,8 +1166,8 @@ void calibrateTitrationPump() {
 
     // Reproduce the recorded dwell (full mix/stabilization timing), yielding for
     // WiFi/MQTT/OTA and honoring abort — same cadence as measureKH's mix loops.
-    unsigned long dwellEnd = millis() + prog[i].dwellMs;
-    while (millis() < dwellEnd) {
+    unsigned long dwellStart = millis();
+    while (millis() - dwellStart < (unsigned long)prog[i].dwellMs) {
       if (abortRequested) break;
       delay(250);
       measurementYield();
@@ -1254,8 +1260,8 @@ static void runDispenseTest(char mode) {
       int s = min(step, DISPENSE_TEST_UNITS - dispensed);
       ok = titrate(s, rpm, false, accel);
       if (ok) dispensed += s;
-      unsigned long pauseEnd = millis() + pauseMs;
-      while (millis() < pauseEnd && !abortRequested) {
+      unsigned long pauseStart = millis();
+      while (millis() - pauseStart < (unsigned long)pauseMs && !abortRequested) {
         delay(100);
         esp_task_wdt_reset();
         if (pauseMs > 1000) measurementYield();
@@ -1492,8 +1498,8 @@ KHResult measureKH() {
   measurementYield();
   // Extra settling time for pH probe to equilibrate from previous
   // acidified solution to fresh sample (~5 pH unit transition)
-  { unsigned long settleEnd = millis() + PROBE_SETTLE_MS;
-    while (millis() < settleEnd) {
+  { unsigned long settleStart = millis();
+    while (millis() - settleStart < (unsigned long)PROBE_SETTLE_MS) {
       delay(500);
       measurementYield();
     }
@@ -1532,8 +1538,8 @@ KHResult measureKH() {
     delay(STIRRER_WARMUP_MS);
     // Same probe settle as the first attempt — without it the retry reads a
     // systematically lower (still-settling) pH and can falsely fail or pass
-    { unsigned long settleEnd = millis() + PROBE_SETTLE_MS;
-      while (millis() < settleEnd) {
+    { unsigned long settleStart = millis();
+      while (millis() - settleStart < (unsigned long)PROBE_SETTLE_MS) {
         delay(500);
         measurementYield();
       }
@@ -1723,8 +1729,8 @@ KHResult measureKH() {
         }
         units += stepVol;
         stepT0 = millis();  // dwell start: pump move complete
-        { unsigned long mixEnd = millis() + cachedMixDelay;
-          while (millis() < mixEnd) {
+        { unsigned long mixStart = millis();
+          while (millis() - mixStart < (unsigned long)cachedMixDelay) {
             if (abortRequested) break;  // Don't make user wait full mix delay on abort
             delay(500);
             measurementYield();
@@ -1749,8 +1755,8 @@ KHResult measureKH() {
         bool isFirstGranDose = (granStepCount == 0);
         int thisMixDelay = cachedMixDelay + (isFirstGranDose ? GRAN_FIRST_DOSE_EXTRA_MIX_MS : 0);
         // Yielding mix delay: feed UI/MQTT every 500ms instead of blocking
-        { unsigned long mixEnd = millis() + thisMixDelay;
-          while (millis() < mixEnd) {
+        { unsigned long mixStart = millis();
+          while (millis() - mixStart < (unsigned long)thisMixDelay) {
             if (abortRequested) break;  // Don't make user wait full mix delay on abort
             delay(500);
             measurementYield();
@@ -2404,12 +2410,13 @@ void setup() {
   // Scheduler with NTP
   scheduler.begin();
   scheduler.onMeasurementDue([]() {
-    if (!operationControl.tryBegin()) return;
+    if (!operationControl.tryBegin()) return false;
     OperationLeaseEnd release;
     abortRequested = false; // New accepted scheduled operation; prior cancellation was observed.
     setLoopHint("sched:measure");
     publishMessage("Scheduled measurement starting");
     measureKHWithValidation();
+    return true;
   });
 
 }

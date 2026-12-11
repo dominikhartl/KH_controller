@@ -77,8 +77,8 @@ static MotorAbortCallback abortCb = nullptr;
 
 // Blocking delay that yields to WiFi/MQTT/OTA, preventing connection starvation
 static void yieldingDelay(unsigned long ms) {
-  unsigned long end = millis() + ms;
-  while (millis() < end) {
+  const unsigned long start = millis();
+  while (millis() - start < ms) {
     if (yieldCb) yieldCb();
     delay(10);
   }
@@ -288,7 +288,11 @@ bool titrate(int volume, float speedRpm, bool noAccel, uint32_t accelOverride) {
   } else {
     titrateStepper->setAcceleration(MOTOR_ACCEL_STEPS_S2);
   }
+  // executeMove yields to MQTT while stepping; defer DNS/TCP reconnects
+  // until the move has stopped, including on abort and timeout.
+  mqttManager.setMotorMode(true);
   bool ok = executeMove(titrateStepper, -totalSteps, TITRATION_TIMEOUT_MS);
+  mqttManager.setMotorMode(false);
 
   if (!ok) {
     Serial.println("ERROR: Titration stopped (timeout or abort)!");
@@ -310,7 +314,10 @@ void titrationAntiSuckback(int steps) {
   if (!titrateStepper || steps <= 0) return;
   titrateStepper->setSpeedInHz(rpmToHz(MOTOR_START_RPM));
   titrateStepper->setAcceleration(100000);
-  if (!executeMove(titrateStepper, steps, 1000) || !checkDriver(titrateStepper, true)) {
+  mqttManager.setMotorMode(true);
+  bool ok = executeMove(titrateStepper, steps, 1000) && checkDriver(titrateStepper, true);
+  mqttManager.setMotorMode(false);
+  if (!ok) {
     digitalWrite(EN_PIN2, HIGH);
   }
 }

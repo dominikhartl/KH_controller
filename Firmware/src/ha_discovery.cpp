@@ -1,4 +1,5 @@
 #include "ha_discovery.h"
+#include "ha_input.h"
 #include "config_store.h"
 #include "scheduler.h"
 #include "wifi_manager.h"
@@ -104,13 +105,6 @@ static void minsToTimeStr(uint16_t mins, char* buf, size_t len) {
   snprintf(buf, len, "%02d:%02d", mins / 60, mins % 60);
 }
 
-// Helper: convert "HH:MM" string to minutes from midnight
-static uint16_t timeStrToMins(const char* str) {
-  int h = 0, m = 0;
-  if (sscanf(str, "%d:%d", &h, &m) != 2) return 0;
-  return (uint16_t)(h * 60 + m);
-}
-
 static void addDeviceBlock(JsonObject& doc) {
   JsonObject dev = doc["dev"].to<JsonObject>();
   JsonArray ids = dev["ids"].to<JsonArray>();
@@ -128,8 +122,8 @@ static void addDeviceBlock(JsonObject& doc) {
 // Plain delay() blocks PubSubClient::loop() and lets the TCP buffer back up,
 // which is the actual failure mode during the discovery burst.
 static void mqttPacedDelay(unsigned long ms) {
-  unsigned long end = millis() + ms;
-  while (millis() < end) {
+  const unsigned long start = millis();
+  while (millis() - start < ms) {
     mqttManager.getClient().loop();
     delay(10);
   }
@@ -534,27 +528,29 @@ void handleConfigSet(const char* topic, const char* payload) {
       strcmp(topic, topicCfgIntervalHoursSet) && strcmp(topic, topicCfgAnchorTimeSet)) return;
   ConfigMutationGuard mutationGuard;
   if (!mutationGuard) return;
-  float val = atof(payload);
-  if (!isfinite(val)) return;
 
   if (strcmp(topic, topicCfgHclVolSet) == 0) {
+    float val;
+    if (!HAInput::volume(payload, val)) return;
     configStore.setHClVolume(val);
     mqttManager.publish(topicCfgHclVol, String(configStore.getHClVolume(), 0).c_str(), true);
   } else if (strcmp(topic, topicCfgSchedModeSet) == 0) {
-    uint8_t mode = (strcmp(payload, "interval") == 0) ? 1 :
-                    (strcmp(payload, "never") == 0) ? 2 : 0;
+    uint8_t mode;
+    if (!HAInput::mode(payload, mode)) return;
     configStore.setScheduleMode(mode);
     scheduler.resetDailyFlags();
     const char* modeStr = (mode == 2) ? "never" : (mode == 1) ? "interval" : "custom";
     mqttManager.publish(topicCfgSchedMode, modeStr, true);
   } else if (strcmp(topic, topicCfgIntervalHoursSet) == 0) {
-    uint8_t h = (uint8_t)atoi(payload);
+    uint8_t h;
+    if (!HAInput::interval(payload, h)) return;
     if (configStore.setIntervalHours(h)) {
       scheduler.resetDailyFlags();
     }
     mqttManager.publish(topicCfgIntervalHours, String(configStore.getIntervalHours()).c_str(), true);
   } else if (strcmp(topic, topicCfgAnchorTimeSet) == 0) {
-    uint16_t mins = timeStrToMins(payload);
+    uint16_t mins;
+    if (!HAInput::anchor(payload, mins)) return;
     configStore.setAnchorTime(mins);
     scheduler.resetDailyFlags();
     char timeBuf[6];

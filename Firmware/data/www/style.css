@@ -350,7 +350,7 @@ header h1{font-size:var(--t-lg);font-weight:600;letter-spacing:-.02em;white-spac
      hint, so all inputs in a row share the same baseline. */
   display:grid;grid-template-rows:1.6em 40px auto;gap:6px;
   font-size:var(--t-xs);font-weight:600;color:var(--text-secondary);
-  text-transform:uppercase;letter-spacing:.04em;
+  text-transform:none;letter-spacing:.04em;
 }
 .config-grid input,.config-grid select,
 .cal-ph-col input,.interval-config select,.interval-config input[type=time],

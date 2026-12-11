@@ -24,7 +24,13 @@ Import("env")
 HISTORY_FILES = ["kh.csv", "ph.csv", "gran.csv", "precision.csv", "last_titration.prog", "attempts.csv"]
 DATA_DIR = os.path.join(env.subst("$PROJECT_DIR"), "data", "history")
 WWW_DIR = os.path.join(env.subst("$PROJECT_DIR"), "data", "www")
-DEVICE_HOST = env.subst("$UPLOAD_PORT") or "khpro.local"
+# Serial upload ports are device paths, not HTTP hosts. Allow the backup
+# endpoint to be selected independently for serial and OTA deployments.
+upload_port = env.subst("$UPLOAD_PORT")
+serial_port = upload_port.startswith("/") or (
+    upload_port.upper().startswith("COM") and upload_port[3:].isdigit())
+DEVICE_HOST = os.environ.get("KH_BACKUP_HOST") or (
+    upload_port if upload_port and not serial_port else "khpro.local")
 
 # Web assets to gzip (source files kept in git, .gz generated at build time)
 GZIP_EXTENSIONS = (".html", ".js", ".css")

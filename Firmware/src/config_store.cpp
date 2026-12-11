@@ -3,6 +3,7 @@
 #include "storage_policy.h"
 #include <config.h>
 #include <EEPROM.h>
+#include <time.h>
 
 namespace {
 inline int      clampi(int v, int lo, int hi)               { return v < lo ? lo : (v > hi ? hi : v); }
@@ -112,13 +113,13 @@ int ConfigStore::getCalUnits() {
   int v = prefs.getInt("cal_drops", 6000);
   return (v < 100) ? 6000 : v;
 }
-float ConfigStore::getFastTitrationPH() { return clampf(prefs.getFloat("fast_ph", FAST_TITRATION_PH_DEFAULT), 4.0f, 7.0f); }
+float ConfigStore::getFastTitrationPH() { return clampf(prefs.getFloat("fast_ph", FAST_TITRATION_PH_DEFAULT), GRAN_REGION_PH, 7.0f); }
 void ConfigStore::setTitrationVolume(float v) { writeTitrationCalibration(prefs, getCalUnits(), v); }
 void ConfigStore::setCorrectionFactor(float v) { prefs.putFloat("corr_f", clampf(v, 0.5f, 2.0f)); }
 void ConfigStore::setHClMolarity(float v) { prefs.putFloat("hcl_mol", clampf(v, 0.001f, 1.0f)); }
 void ConfigStore::setHClVolume(float v) { prefs.putFloat("hcl_vol", v); }
 void ConfigStore::setCalUnits(int v) { writeTitrationCalibration(prefs, v, getTitrationVolume()); }
-void ConfigStore::setFastTitrationPH(float v) { prefs.putFloat("fast_ph", clampf(v, 4.0f, 7.0f)); }
+void ConfigStore::setFastTitrationPH(float v) { prefs.putFloat("fast_ph", clampf(v, GRAN_REGION_PH, 7.0f)); }
 uint8_t ConfigStore::getEndpointMethod() { return prefs.getUChar("ep_method", 0); }
 void ConfigStore::setEndpointMethod(uint8_t m) { prefs.putUChar("ep_method", m); }
 float ConfigStore::getMinStartPH() { return prefs.getFloat("min_sph", MIN_START_PH_DEFAULT); }
@@ -187,9 +188,30 @@ void ConfigStore::setSamplePumpRPM(float rpm)    { prefs.putFloat("samp_rpm", cl
 float ConfigStore::getSampleCalRevsPerML()       { return clampf(prefs.getFloat("samp_cal", 4.55f /* 350 revs / 77.0 mL */), 0.5f, 100.0f); }
 void ConfigStore::setSampleCalRevsPerML(float v) { prefs.putFloat("samp_cal", clampf(v, 0.5f, 100.0f)); }
 
+// A weighed volume is valid only after a completed calibration run. Pending
+// revolutions are volatile so a reboot or failed new run cannot authorize a save.
+static int pendingSampleRevolutions = 0;
+int ConfigStore::getPendingSampleCalRevolutions() { return pendingSampleRevolutions; }
+void ConfigStore::setPendingSampleCalRevolutions(int revolutions) {
+  pendingSampleRevolutions = revolutions >= 50 && revolutions <= 2200 ? revolutions : 0;
+}
+bool ConfigStore::savePendingSampleCalibration(float volume) {
+  if (pendingSampleRevolutions == 0 || !std::isfinite(volume) || volume <= 0.1f) return false;
+  float factor = (float)pendingSampleRevolutions / volume;
+  if (!std::isfinite(factor) || factor < 0.5f || factor > 100.0f) return false;
+  if (prefs.putFloat("samp_cal", factor) != sizeof(float)) return false;
+  pendingSampleRevolutions = 0;
+  setSampleCalTimestamp((uint32_t)time(nullptr));
+  return true;
+}
+
 // Sample pump calibration revolutions (how many revs during calibration run)
 int ConfigStore::getSampleCalRevolutions()       { return clampi(prefs.getInt("samp_cal_rev", SAMPLE_CAL_REVOLUTIONS), 50, 2200); }
-void ConfigStore::setSampleCalRevolutions(int v) { prefs.putInt("samp_cal_rev", clampi(v, 50, 2200)); }
+void ConfigStore::setSampleCalRevolutions(int v) {
+  int revolutions = clampi(v, 50, 2200);
+  if (revolutions != getSampleCalRevolutions()) setPendingSampleCalRevolutions(0);
+  prefs.putInt("samp_cal_rev", revolutions);
+}
 
 int ConfigStore::getNumWashes()                  { return clampi(prefs.getInt("num_washes", 2), 1, 5); }
 void ConfigStore::setNumWashes(int n)            { prefs.putInt("num_washes", clampi(n, 1, 5)); }

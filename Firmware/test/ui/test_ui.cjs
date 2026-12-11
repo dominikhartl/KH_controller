@@ -15,6 +15,8 @@ const fs=require('fs'),path=require('path'),assert=require('node:assert/strict')
    window.confirm=()=>true;window.alert=()=>{};
  });
  await page.goto('http://kh.test');
+ assert.match(await page.locator('#cfg-drop_ul').locator('..').textContent(), /\(ul\)/);
+ assert.equal(await page.locator('#cfg-drop_ul').locator('..').evaluate(el=>getComputedStyle(el).textTransform),'none','volume units must retain case');
  await page.evaluate(()=>{openSocket();deliver({type:'state',busy:false,measuring:false,config:{ezo_active:false}});});
  await page.evaluate(()=>deliver({type:'state',khSlope:0.1,khIntercept:8.8,khSlopeT0:1790856000,probe:{ezo:false,health:'Good',acidEff:99.4,alkEff:96,asymmetry:3.46,calAge:0,noise:0.8,mV:1327.8,v4:2051.9,v7:1525.5,v10:1015}}));
  assert.match(await page.locator('#probe-health').textContent(),/Good/,'initial state before history must render probe health');
@@ -98,6 +100,19 @@ const fs=require('fs'),path=require('path'),assert=require('node:assert/strict')
  await page.locator('#cfg-sample_cal_vol').fill('69');await page.locator('[data-save-config="sample_cal_vol"]').click();
  assert.equal(await page.evaluate(()=>sent.filter(x=>x.key==='sample_cal_vol').length),0,'old collected sample cannot use changed revolutions');
  assert.match(await page.locator('#cfg-sample_cal_vol').locator('..').textContent(),/calibration again/);
+ // A started or aborted calibration cannot authorize saving the collected volume.
+ const revSave=await page.evaluate(()=>sent.filter(x=>x.key==='sample_cal_revs').at(-1));
+ await page.evaluate(revSave=>deliver({type:'configResult',key:'sample_cal_revs',requestId:revSave.requestId,ok:true,value:500}),revSave);
+ await page.evaluate(()=>{deliver({type:'state',busy:true,operation:'cs',config:{pending_sample_revs:0}});deliver({type:'state',busy:false,operation:'',config:{pending_sample_revs:0}});});
+ await page.locator('[data-save-config="sample_cal_vol"]').click();
+ assert.equal(await page.evaluate(()=>sent.filter(x=>x.key==='sample_cal_vol').length),0,'aborted calibration must not authorize saving');
+ await page.evaluate(()=>deliver({type:'state',busy:false,config:{pending_sample_revs:500}}));
+ await page.locator('[data-save-config="sample_cal_vol"]').click();
+ const volumeSave=await page.evaluate(()=>sent.filter(x=>x.key==='sample_cal_vol').at(-1));
+ assert.equal(volumeSave.value,69,'successful completed calibration authorizes one volume save');
+ await page.evaluate(volumeSave=>deliver({type:'configResult',key:'sample_cal_vol',requestId:volumeSave.requestId,ok:true,value:69}),volumeSave);
+ await page.locator('[data-save-config="sample_cal_vol"]').click();
+ assert.equal(await page.evaluate(()=>sent.filter(x=>x.key==='sample_cal_vol').length),1,'successful save consumes calibration readiness');
  console.log('PASS validation, acknowledgement ordering, calibration submission and schedule draft');
  await page.evaluate(()=>deliver({type:'state',busy:false,measuring:false,config:{ezo_active:true,ezo_cal_points:0}}));
  assert.equal(await page.locator('[data-cmd="4"]').isDisabled(),true);

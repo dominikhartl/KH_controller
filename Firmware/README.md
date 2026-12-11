@@ -29,7 +29,9 @@ For hardware details (bill of materials, PCB layout, pin configuration, HCl prep
    cp include/credentials.h.example include/credentials.h
    ```
 
-   Edit `include/credentials.h` with your WiFi and MQTT credentials.
+   Edit `include/credentials.h` with your WiFi and MQTT credentials, and uncomment
+   `KH_OTA_PASSWORD` with a unique, nonempty password. Firmware builds require it
+   so an update cannot accidentally disable authenticated OTA.
 
 3. **Build and upload firmware** (via USB)
 
@@ -40,8 +42,20 @@ For hardware details (bill of materials, PCB layout, pin configuration, HCl prep
 4. **Upload web interface** (LittleFS filesystem)
 
    ```bash
-   pio run -t uploadfs
+   KH_BACKUP_HOST=khpro.local pio run -e serial -t uploadfs --upload-port /dev/cu.usbserial-DEVICE
    ```
+
+   Replace the serial device path for your computer. `KH_BACKUP_HOST` is the
+   device's HTTP hostname or IP address, independent of the USB upload port;
+   the device must remain reachable over WiFi while its retained files are
+   downloaded before the filesystem image is built. It defaults to
+   `khpro.local` for serial uploads, or the OTA upload hostname for OTA uploads.
+
+   Both upload environments cancel if any retained file cannot be backed up.
+   This currently also blocks fresh devices that lack optional files such as
+   `precision.csv` or `last_titration.prog`: a missing-file response cannot yet
+   be verified against a device file manifest. Do not bypass the preservation
+   hook on a device containing history.
 
 5. **OTA updates** (after initial USB upload)
 

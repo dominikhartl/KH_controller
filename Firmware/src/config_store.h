@@ -77,6 +77,9 @@ public:
   void setSamplePumpRPM(float rpm);
   float getSampleCalRevsPerML();   // Sample pump calibration: revolutions per mL (default ~4.55)
   void setSampleCalRevsPerML(float v);
+  int getPendingSampleCalRevolutions();
+  void setPendingSampleCalRevolutions(int revolutions);
+  bool savePendingSampleCalibration(float volume);
   int getSampleCalRevolutions();   // Revolutions used during sample pump calibration run (default 350)
   void setSampleCalRevolutions(int v);
   int getNumWashes();              // Number of washes before measurement (default 2, range 1-5)
