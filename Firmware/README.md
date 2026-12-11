@@ -168,6 +168,22 @@ Each input writes immediately on change with a transient "Saved" confirmation; t
 
 The device uses MQTT auto-discovery, so entities appear automatically in Home Assistant once connected to the same MQTT broker.
 
+### Recovery and error monitoring (0.7.2)
+
+The retained `<devicename>/health` topic (normally `KHpro/health`) reports active problems independently of the retained `<devicename>/error` text. Discovery adds **Controller Problem**, **Motor Fault**, **Measurement Failed**, **Temperature Fallback**, **Diagnostic Storage Fault**, **Recovery Active**, and **Unmonitored Driver** binary sensors, plus **Motor Fault Reason**, **Temperature Recovery**, **Error Sequence**, and **Last Error Unix Time** sensors. Existing **Last Error**, **Water Temperature**, and **Temperature source** entities are preserved.
+
+Use Controller Problem for a persistent alert, Temperature Fallback for sensor outages, and Error Sequence changes for new error notifications. Last Error remains available after recovery; its presence alone does not mean a fault is still active. General warnings/errors update Last Error without incorrectly marking a KH measurement failed. A successful accepted KH result clears Measurement Failed; successful motor preflight clears Motor Fault. Water Temperature is unavailable during fallback, rather than reporting the configured compensation value as measured water temperature.
+
+Unexpected panic, watchdog and brownout resets are recorded through Last Error on the next boot. A retained KH-operation marker also raises Measurement Failed for interrupted KH attempts. Normal update/cold boots do not raise a false crash error. This records reset type and activity context; a full exception backtrace requires separate crash capture.
+
+Health is published on changes (at most once a second), at least every 30 seconds while connected, and after reconnect. Failed publishes are retried; the MQTT availability/LWT entity still distinguishes a disconnected controller. No Home Assistant notification automation is installed by the firmware.
+
+Temperature recovery runs without restarting the controller: up to three conversions, rediscovery after 30 seconds, then one bus reinitialization after three failed cycles and 60-second backoff until recovery. KH compensation is fixed for each attempt, using a sensor reading no older than 120 seconds or the configured fallback. Calibration requires a reading no older than 10 seconds, with a 3-second acquisition budget.
+
+A pump fault stops and disables both outputs and skips cleanup. The failed dose is never replayed. A later manual or scheduled operation checks the required drivers at elapsed 0, 1, and 5 seconds and verifies their configuration before motion. Shutdown flags block immediately. Per-pump **Driver monitoring** settings are Auto detect, UART required, and explicit Legacy/unmonitored; an absent driver never silently becomes legacy. Settings are rejected while busy; accepted idle changes apply during the next preflight. There is no new automatic reboot or immediate retry of a failed KH attempt.
+
+Download `/api/recovery` for readable fault evidence and temperature status. The latest eight events and first motor fault are stored in two alternating checksummed `/diagnostics/faults-*.bin` snapshots, each below 8 KiB. Writes run only with pump outputs disabled. `save_history.py` preserves these and the additive `/history/attempt_sources.csv` provenance file during filesystem uploads; original history CSV columns are unchanged. Physical pulse delivery and recovery still require hardware acceptance testing before release.
+
 ### Entities Created
 
 **Sensors**: KH value (dKH), pH (start), measured pH (live), KH trend (dKH/day), KH deviation (dKH, signed `measured − predicted`), measurement confidence, Gran R², cross-validation diff, data points, measurement time, sample volume (computed from calibration), WiFi signal, uptime, probe health, acid slope efficiency, alkaline slope efficiency, probe asymmetry, probe response time, calibration age

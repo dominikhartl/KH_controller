@@ -17,12 +17,15 @@ import shutil
 import subprocess
 import atexit
 import tempfile
+import json
+import urllib.error
 from SCons.Script import COMMAND_LINE_TARGETS
 
 Import("env")
 
 HISTORY_FILES = ["kh.csv", "ph.csv", "gran.csv", "precision.csv", "last_titration.prog", "attempts.csv"]
 DATA_DIR = os.path.join(env.subst("$PROJECT_DIR"), "data", "history")
+DIAGNOSTICS_DIR = os.path.join(env.subst("$PROJECT_DIR"), "data", "diagnostics")
 WWW_DIR = os.path.join(env.subst("$PROJECT_DIR"), "data", "www")
 # Serial upload ports are device paths, not HTTP hosts. Allow the backup
 # endpoint to be selected independently for serial and OTA deployments.
@@ -87,7 +90,35 @@ def cleanup_after_upload(source, target, env):
     if os.path.exists(DATA_DIR):
         shutil.rmtree(DATA_DIR)
         print("  Cleaned up data/history/")
+    if os.path.exists(DIAGNOSTICS_DIR): shutil.rmtree(DIAGNOSTICS_DIR)
     restore_originals()
+
+
+def backup_fault_evidence(host, staging):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://{host}/api/recovery-files", timeout=15) as response:
+            if response.status != 200: raise RuntimeError(f"HTTP {response.status}")
+            manifest = json.loads(response.read(4096))
+    except urllib.error.HTTPError as error:
+        if error.code != 404: raise
+        # A missing endpoint alone is not authoritative absence. Verify a known older firmware.
+        with urllib.request.urlopen(f"http://{host}/api/diagnostics", timeout=15) as response:
+            legacy = json.loads(response.read())
+        if legacy.get("firmware") not in ("0.6.2", "0.6.3", "0.6.4"):
+            raise RuntimeError("Cannot verify optional diagnostic-file absence") from error
+        return []
+    names = manifest.get("files")
+    if manifest.get("schema") != 1 or not isinstance(names, list) or len(names) != len(set(names)) or any(n not in ("faults-a.bin", "faults-b.bin", "attempt_sources.csv") for n in names):
+        raise RuntimeError("Invalid recovery file manifest")
+    for name in names:
+        folder = "history" if name == "attempt_sources.csv" else "diagnostics"
+        with urllib.request.urlopen(f"http://{host}/{folder}/{name}", timeout=15) as response:
+            if response.status != 200: raise RuntimeError(f"HTTP {response.status}")
+            data = response.read() if name == "attempt_sources.csv" else response.read(8193)
+        if name != "attempt_sources.csv" and (not data or len(data)>8192): raise RuntimeError("Invalid fault snapshot size")
+        with open(os.path.join(staging,name),"wb") as output: output.write(data)
+    return names
 
 
 # Fail closed before modifying assets or constructing a filesystem image.
@@ -108,6 +139,21 @@ if "uploadfs" in COMMAND_LINE_TARGETS:
                     output.write(data)
             except Exception as error:
                 raise RuntimeError(f"Filesystem upload cancelled: could not preserve {name}: {error}") from error
+        try:
+            diagnostic_names = backup_fault_evidence(DEVICE_HOST, staging)
+        except Exception as error:
+            raise RuntimeError(f"Filesystem upload cancelled: could not preserve fault evidence: {error}") from error
+        os.makedirs(DIAGNOSTICS_DIR, exist_ok=True)
+        for name in ("faults-a.bin", "faults-b.bin"):
+            stale = os.path.join(DIAGNOSTICS_DIR, name)
+            if os.path.exists(stale): os.remove(stale)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        provenance=os.path.join(DATA_DIR,"attempt_sources.csv")
+        if os.path.exists(provenance): os.remove(provenance)
+        for name in diagnostic_names:
+            destination=DATA_DIR if name=="attempt_sources.csv" else DIAGNOSTICS_DIR
+            shutil.copy2(os.path.join(staging,name),os.path.join(destination,name))
+            shutil.copy2(os.path.join(staging,name),os.path.join(backup_dir,name))
         os.makedirs(DATA_DIR, exist_ok=True)
         for name in HISTORY_FILES:
             shutil.copy2(os.path.join(staging, name), os.path.join(backup_dir, name))

@@ -1,3 +1,4 @@
+extern bool isAbortRequested();
 #include "ui_validation.h"
 #include "web_server.h"
 #include "ha_discovery.h"
@@ -9,6 +10,7 @@
 #include "scheduler.h"
 #include "stirrer.h"
 #include "temperature.h"
+#include "fault_store.h"
 #include "tmc_driver.h"
 #include "hw_diagnostics.h"
 #include "setup_page.h"
@@ -161,12 +163,14 @@ static int predPointCount = 0;
 static float cachedKH = 0;
 static float cachedLastStartPH = 0;
 static float cachedHClVol = 0;
+static float cachedFallbackTemp = 23;
 static uint32_t acceptedKHTs = 0, samplePHTs = 0;
 
 void initBroadcastCache() {
   cachedKH = configStore.getLastKH();
   cachedLastStartPH = configStore.getLastStartPH();
   cachedHClVol = configStore.getHClVolume();
+  cachedFallbackTemp = configStore.getMeasTempC();
   uint32_t ts[1]; float values[1];
   if (getRecentKHValuesWithTime(ts, values, 1) > 0) acceptedKHTs = ts[0];
 }
@@ -693,13 +697,15 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
         configStore.setPhSensorType((int)value == 1 ? PH_SENSOR_ADS1115 : PH_SENSOR_INTERNAL);
         addLogEntry('m', "pH sensor setting changed. Reboot to apply.");
       }
+      else if (strcmp(key,"sample_driver_mode")==0) { configStore.setDriverMode(true,(uint8_t)value); }
+      else if (strcmp(key,"titrate_driver_mode")==0) { configStore.setDriverMode(false,(uint8_t)value); }
       else if (strcmp(key, "sample_spreadcycle") == 0) {
         configStore.setSampleSpreadCycle((int)value == 1);
-        setSampleSpreadCycle((int)value == 1);
+        // Applied by the owner task during the next preflight.
       }
       else if (strcmp(key, "titrate_spreadcycle") == 0) {
         configStore.setTitrateSpreadCycle((int)value == 1);
-        setTitrateSpreadCycle((int)value == 1);
+        // Applied by the owner task during the next preflight.
       }
       else {
         saved = false;
@@ -777,12 +783,11 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
 
 void calibratePH(int bufferPH) {
   // Read temperature for buffer pH compensation (DS18B20 → fallback to config)
-  float calTemp;
-  if (hasTemperatureSensor()) {
-    calTemp = getWaterTemperatureC();
-  } else {
-    calTemp = configStore.getMeasTempC();
-  }
+  float calTemp=NAN;
+  bool sensorTemperature=acquireTemperature(10000,3000,calTemp);
+  if(!sensorTemperature){calTemp=configStore.getMeasTempC();publishMessage("Calibration temperature: configured fallback");}
+  else publishMessage("Calibration temperature: fresh sensor reading");
+  if(isAbortRequested()){publishError("Calibration cancelled");return;}
   // A single calTempC is stored for all three buffer points. If this point is
   // calibrated at a different temperature than the previous one (e.g. on
   // another day), the piecewise slopes mix temperatures — warn the user.
@@ -1006,6 +1011,8 @@ void executeCommand(const char* cmd) {
 void broadcastTitrationStart() {
   mesCount = 0;
   granBufCount = 0;
+  granBufR2=granBufEqML=granBufWinLowML=granBufWinHighML=granBufSlopeML=granBufIntercept=0;
+  granBufUsed=false;granBufNWindows=0;
   safeTextAll("{\"type\":\"mesStart\"}");
 }
 
@@ -1044,9 +1051,20 @@ void broadcastState() {
   doc["wifiOk"] = wifiManager.isConnected();
   doc["ntpOk"] = scheduler.isTimeSynced();
   doc["nextMeas"] = scheduler.getNextMeasurementTime();
-  doc["water_temp"] = isDeviceBusy() ? getCachedWaterTemperatureC() : getWaterTemperatureC();
-  doc["measurement_temp_c"] = getCurrentMeasurementTemperatureC();
-  doc["temp_sensor"] = hasTemperatureSensor();
+  auto temperature=copyTemperatureStatus();
+  doc["water_temp"] = temperature.value;
+  doc["measurement_temp_c"] = hasLastKHResult?lastKHResult.measurementTemp:NAN;
+  doc["measurement_temperature_source"]=!hasLastKHResult||!isfinite(lastKHResult.measurementTemp)?"unavailable":lastKHResult.temperatureFromSensor?"sensor":"configured fallback";
+  doc["temp_sensor"] = temperature.valid;
+  doc["temperature_state"]=temperatureStateName(temperature.state);
+  doc["temperature_age_s"]=temperature.sequence?(int)(temperature.ageMs/1000):-1;
+  cachedFallbackTemp=configStore.getMeasTempC();
+  doc["temperature_fallback_c"]=cachedFallbackTemp;
+  auto recovery=copyRecoveryStatus();
+  doc["motor_fault"]=recovery.motorFault;doc["recovery_active"]=recovery.recovering;
+  doc["last_fault"]=recovery.lastError;doc["measurement_failed"]=recovery.measurementFailed;
+  doc["lastCrash"]=lastCrashInfo;
+  doc["sample_driver_mode"]=configStore.getDriverMode(true);doc["titrate_driver_mode"]=configStore.getDriverMode(false);
   doc["tmc"] = isTMCDetected();
   doc["stirrer"] = isStirrerRunning();
   doc["measuring"] = isMeasuringKH.load();
@@ -1182,6 +1200,7 @@ void broadcastState() {
     cfg["ezo_acid_slope"] = getEZOAcidSlope();
     cfg["ezo_base_slope"] = getEZOBaseSlope();
   }
+  cfg["sample_driver_mode"]=configStore.getDriverMode(true);cfg["titrate_driver_mode"]=configStore.getDriverMode(false);
   cfg["sample_spreadcycle"] = configStore.getSampleSpreadCycle();
   cfg["titrate_spreadcycle"] = configStore.getTitrateSpreadCycle();
 
@@ -1216,17 +1235,20 @@ void broadcastState() {
 void broadcastStateLight() {
   if (ws.count() == 0) return;
 
-  static char buf[512];
+  static char buf[768];
   char phText[16], startText[16], tempText[16];
   diagFloat(phText, sizeof(phText), pH, 3);
   diagFloat(startText, sizeof(startText), startPH, 2);
-  diagFloat(tempText, sizeof(tempText), getCachedWaterTemperatureC(), 1);
+  const auto temperature=copyTemperatureStatus();
+  const auto recovery=copyRecoveryStatus();
+  diagFloat(tempText, sizeof(tempText), temperature.value, 1);
   int n = snprintf(buf, sizeof(buf),
     "{\"type\":\"state\",\"ph\":%s,\"startPh\":%s,\"units\":%d,"
     "\"uptime\":%lu,\"freeHeap\":%lu,\"heapMin\":%lu,"
     "\"operation\":\"%s\",\"busy\":%s,\"measuring\":%s,\"measPhase\":%d,\"rssi\":%d,"
     "\"wifiOk\":%s,\"mqttOk\":%s,\"ntpOk\":%s,"
     "\"stirrer\":%s,\"water_temp\":%s,\"temp_sensor\":%s,"
+    "\"temperature_state\":\"%s\",\"temperature_age_s\":%ld,\"temperature_fallback_c\":%.1f,\"recovery_active\":%s,"
     "\"kh\":%.2f,\"lastStartPh\":%.2f,\"hclVol\":%.1f",
     phText, startText, units.load(),
     millis() / 1000,
@@ -1240,11 +1262,14 @@ void broadcastStateLight() {
     scheduler.isTimeSynced() ? "true" : "false",
     isStirrerRunning() ? "true" : "false",
     tempText,
-    hasTemperatureSensor() ? "true" : "false",
+    temperature.valid ? "true" : "false",
+    temperatureStateName(temperature.state),temperature.sequence?(long)(temperature.ageMs/1000):-1L,cachedFallbackTemp,recovery.recovering?"true":"false",
     cachedKH, cachedLastStartPH, cachedHClVol);
+  if(n<0 || (size_t)n>=sizeof(buf)-1)return;
   if (lastCrashInfo[0]) {
     n += snprintf(buf + n, sizeof(buf) - n, ",\"lastCrash\":\"%s\"", lastCrashInfo);
   }
+  if(n<0 || (size_t)n>=sizeof(buf)-1)return;
   snprintf(buf + n, sizeof(buf) - n, "}");
   safeTextAll(buf);
 }
@@ -1878,13 +1903,31 @@ static int diagFloat(char* buf, size_t len, float val, int dec) {
 }
 
 void setupWebServer() {
-  if (!LittleFS.begin(false)) Serial.println("LittleFS mount failed; automatic formatting disabled to preserve history");
+  const bool filesystemReady=LittleFS.begin(false);
+  if (!filesystemReady) Serial.println("LittleFS mount failed; automatic formatting disabled to preserve history");
 
   // Serve static files from LittleFS
   server.serveStatic("/", LittleFS, "/www/").setDefaultFile("index.html").setCacheControl("no-cache");
 
   // Serve history files for backup before filesystem upload
   server.serveStatic("/history/", LittleFS, "/history/");
+  initFaultStore(filesystemReady);
+  server.serveStatic("/diagnostics/",LittleFS,"/diagnostics/");
+  server.on("/api/recovery",HTTP_GET,[](AsyncWebServerRequest* request){
+    JsonDocument doc;addRecoveryJson(doc.to<JsonObject>());
+    auto t=copyTemperatureStatus();auto temp=doc["temperature"].to<JsonObject>();
+    temp["available"]=t.valid;temp["value"]=t.value;temp["state"]=temperatureStateName(t.state);
+    temp["source"]=t.valid?"sensor":"configured fallback";temp["last_good_age_ms"]=t.sequence?(int64_t)t.ageMs:-1;
+    temp["failures"]=t.failures;temp["recoveries"]=t.recoveries;temp["sequence"]=t.sequence;
+    AsyncResponseStream* response=request->beginResponseStream("application/json");serializeJson(doc,*response);request->send(response);
+  });
+  server.on("/api/recovery-files",HTTP_GET,[](AsyncWebServerRequest* request){
+    if(!isFaultStoreReady()){request->send(503,"application/json","{\"error\":\"Filesystem unavailable\"}");return;}
+    // Authoritative manifest distinguishes absent optional files from an HTTP error.
+    JsonDocument doc;doc["schema"]=1;auto files=doc["files"].to<JsonArray>();
+    uint8_t mask=faultFileMask();if(mask&1)files.add("faults-a.bin");if(mask&2)files.add("faults-b.bin");if(mask&4)files.add("attempt_sources.csv");
+    AsyncResponseStream* response=request->beginResponseStream("application/json");serializeJson(doc,*response);request->send(response);
+  });
 
   // WebSocket handler
   ws.onEvent(onWebSocketEvent);
@@ -2372,10 +2415,21 @@ void setupWebServer() {
             if (dp >= logCount) ds = 12;
             return p; // Raw bytes may fill maxLen; no terminator is required.
           }
-          case 12: { // Close event log + close JSON
-            n = snprintf(b, maxLen, "]}");
-            ds = 13;
-            break;
+          case 12: { // Append a coherent recovery snapshot, streamed across bounded chunks.
+            if(cursor->event.length()==0){
+              JsonDocument recovery;addRecoveryJson(recovery.to<JsonObject>());
+              auto t=copyTemperatureStatus();auto temp=recovery["temperature"].to<JsonObject>();
+              temp["available"]=t.valid;temp["value"]=t.value;temp["state"]=temperatureStateName(t.state);
+              temp["age_ms"]=t.sequence?(int64_t)t.ageMs:-1;temp["failures"]=t.failures;temp["recoveries"]=t.recoveries;
+              recovery["measurement_temperature_source"]=!cursor->available||!isfinite(cursor->result.measurementTemp)?"unavailable":cursor->result.temperatureFromSensor?"sensor":"configured fallback";
+              // ArduinoJson replaces an Arduino String destination; add framing after serialization.
+              serializeJson(recovery,cursor->event);
+              cursor->event=String("],\"recovery\":")+cursor->event+"}";cursor->eventOffset=0;
+            }
+            size_t take=std::min(maxLen,cursor->event.length()-cursor->eventOffset);
+            memcpy(b,cursor->event.c_str()+cursor->eventOffset,take);cursor->eventOffset+=take;
+            if(cursor->eventOffset==cursor->event.length()){cursor->event="";ds=13;}
+            return take;
           }
           default:
             return (size_t)0;

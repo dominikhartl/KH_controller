@@ -13,6 +13,7 @@ confidence = source[confidence_start:confidence_end]
 prefix = r'''
 #include <algorithm>
 #include <cassert>
+void markMeasurementHealthy(){}
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

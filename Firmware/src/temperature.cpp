@@ -1,115 +1,96 @@
 #include "temperature.h"
+#include <Arduino.h>
+#include <esp_task_wdt.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include "pins.h"
-#include "config.h"
 #include "config_store.h"
-#include <math.h>
-#include <atomic>
-
-extern void publishMessage(const char* message);
-
-static OneWire* oneWire = nullptr;
-static DallasTemperature* sensors = nullptr;
-static std::atomic<bool> sensorFound{false};
-
-
-// HTTP diagnostics may read this from AsyncTCP; never access OneWire there.
-static std::atomic<float> cachedWaterTemperatureC{NAN};
-static float cacheTemperature(float value) {
-  cachedWaterTemperatureC.store(value, std::memory_order_relaxed);
-  return value;
+#include "fault_store.h"
+extern void publishMessage(const char*);
+extern bool isAbortRequested();
+static OneWire bus(TEMP_SENSOR_PIN);
+static DallasTemperature sensor(&bus);
+static portMUX_TYPE tempMux=portMUX_INITIALIZER_UNLOCKED;
+static TemperatureSnapshot snapshot;
+// Hardware/state-machine fields are exclusively owned by loopTask.
+static TemperatureSnapshot current;
+static bool ready=false, found=false, converting=false, reinitialized=false, waiting=false;
+static uint8_t attempts=0, failedCycles=0;
+static uint32_t lastAction=0, interval=0;
+static bool frozen=false;
+static float frozenTemperature=NAN;
+void freezeMeasurementTemperature(float t){frozenTemperature=t;frozen=true;}
+void unfreezeMeasurementTemperature(){frozen=false;}
+static void saveSnapshot(){portENTER_CRITICAL(&tempMux);snapshot=current;portEXIT_CRITICAL(&tempMux);}
+TemperatureSnapshot copyTemperatureStatus(){
+  portENTER_CRITICAL(&tempMux);auto s=snapshot;portEXIT_CRITICAL(&tempMux);
+  s.ageMs=s.sequence?(uint32_t)(millis()-s.lastGoodMs):0;
+  s.valid=s.valid&&s.ageMs<=120000;if(!s.valid)s.value=NAN;return s;
 }
-float getCachedWaterTemperatureC() {
-  return cachedWaterTemperatureC.load(std::memory_order_relaxed);
+float getCachedWaterTemperatureC(){return copyTemperatureStatus().value;}
+float getWaterTemperatureC(){return getCachedWaterTemperatureC();}
+bool hasTemperatureSensor(){return copyTemperatureStatus().valid;}
+float getMeasurementTemperatureC(){if(frozen)return frozenTemperature;float t=getWaterTemperatureC();return isfinite(t)?t:configStore.getMeasTempC();}
+static bool discover(){
+  sensor.begin();found=sensor.getDeviceCount()>0;
+  if(found){sensor.setResolution(12);current.parasitePower=sensor.isParasitePowerMode();sensor.setWaitForConversion(current.parasitePower);}
+  return found;
 }
-
-void initTemperature() {
-  oneWire = new OneWire(TEMP_SENSOR_PIN);
-  if (!oneWire) { Serial.println("FATAL: OneWire alloc failed"); return; }
-  sensors = new DallasTemperature(oneWire);
-  if (!sensors) { Serial.println("FATAL: DallasTemp alloc failed"); return; }
-  constexpr int kBootProbeAttempts = 5;
-  constexpr unsigned long kBootProbeDelayMs = 200;
-  for (int attempt = 1; attempt <= kBootProbeAttempts; ++attempt) {
-    sensors->begin();
-    if (sensors->getDeviceCount() > 0) {
-      sensorFound = true;
-      if (attempt > 1) {
-        Serial.printf("DS18B20 detected on attempt %d/%d\n", attempt, kBootProbeAttempts);
-      }
-      break;
-    }
-    if (attempt < kBootProbeAttempts) {
-      Serial.printf("DS18B20 not found on attempt %d/%d, retrying...\n", attempt, kBootProbeAttempts);
-      delay(kBootProbeDelayMs);
-    }
+static void failedCycle(uint32_t now){
+  if(failedCycles<255)++failedCycles;
+  if(failedCycles>=3&&!reinitialized){bus.begin(TEMP_SENSOR_PIN);reinitialized=true;recordRecoveryEvent("Temperature bus reinitialized after repeated failures");}
+  interval=reinitialized?60000:30000;lastAction=now;waiting=true;attempts=0;found=false;
+  current.state=TemperatureState::Backoff;saveSnapshot();
+}
+void initTemperature(){
+  ready=true;current={};found=false;converting=false;reinitialized=false;waiting=false;attempts=0;failedCycles=0;interval=0;
+  for(int i=0;i<5;++i){if(discover())break;if(i<4)delay(200);}
+  if(!found){recordRecoveryEvent("Temperature unavailable; using configured fallback");failedCycle(millis());}
+  else {lastAction=millis();saveSnapshot();}
+}
+void serviceTemperature(uint32_t now,bool allowed,uint32_t budget){
+  if(!ready||!allowed)return;
+  const uint32_t started=millis();
+  if(waiting && (uint32_t)(now-lastAction)<interval)return;
+  if(!converting){
+    waiting=false;
+    if(!found&&!discover()){++current.failures;failedCycle(now);return;}
+    // Power mode is only known after discovery. Reserve a full conversion before
+    // starting parasite-powered work, including time already spent discovering.
+    const uint32_t spent=millis()-started;
+    if(current.parasitePower && (spent>=budget || budget-spent<750)){saveSnapshot();return;}
+    current.state=attempts?TemperatureState::Retrying:TemperatureState::Converting;
+    sensor.requestTemperatures();lastAction=millis();converting=true;saveSnapshot();
+    if(!current.parasitePower)return;
+    now=millis(); // parasite conversion waited while providing power, only at safe idle points
   }
-  if (sensorFound) {
-    sensors->setResolution(12);  // 0.0625°C precision
-    sensors->setWaitForConversion(true);
-    sensors->requestTemperatures();
-    float t = sensors->getTempCByIndex(0);
-    // 85.0°C is the DS18B20 power-on reset default — discard it
-    if (t == 85.0f) {
-      delay(800);  // 12-bit conversion takes ~750ms
-      sensors->requestTemperatures();
-      t = sensors->getTempCByIndex(0);
-    }
-    cacheTemperature(isfinite(t) && t >= -55.0f && t <= 125.0f && t != 85.0f ? t : NAN);
-    Serial.printf("DS18B20 temperature sensor found: %.2f °C (12-bit)\n", t);
-    publishMessage("Temperature sensor detected");
-  } else {
-    Serial.println("No temperature sensor found; configured manual temperature will be used");
-    publishMessage("No temperature sensor; using configured manual temperature");
+  if(!current.parasitePower && (uint32_t)(now-lastAction)<750)return;
+  float t=sensor.getTempCByIndex(0);converting=false;
+  if(isfinite(t)&&t>=-55&&t<=125&&t!=85){
+    if(!current.valid){++current.recoveries;recordRecoveryEvent("Temperature sensor reading recovered");publishMessage("Temperature sensor reading recovered");}
+    current.value=t;current.valid=true;current.lastGoodMs=now;++current.sequence;current.state=TemperatureState::Healthy;
+    attempts=failedCycles=0;reinitialized=false;lastAction=now;interval=10000;waiting=true;saveSnapshot();return;
   }
+  if(current.valid){recordRecoveryEvent("Temperature lost; using configured fallback");publishMessage("Temperature lost; using configured fallback");}
+  current.valid=false;current.value=NAN;++current.failures;++attempts;found=false;
+  if(attempts>=3){failedCycle(now);return;}
+  current.state=TemperatureState::Retrying;lastAction=now;interval=50;waiting=true;saveSnapshot();
 }
-
-float getWaterTemperatureC() {
-  if (!sensors) return cacheTemperature(NAN);
-  if (!sensorFound) {
-    static unsigned long lastReprobeMs = 0;
-    unsigned long now = millis();
-    if (lastReprobeMs == 0 || now - lastReprobeMs >= 30000UL) {
-      lastReprobeMs = now;
-      sensors->begin();
-      if (sensors->getDeviceCount() > 0) {
-        sensorFound = true;
-        sensors->setResolution(12);
-        sensors->setWaitForConversion(true);
-
-      }
-    }
-    if (!sensorFound) return cacheTemperature(NAN);
-  }
-  // A transient bus/CRC error or sensor power-on value must not cancel KH.
-  // Bound recovery work to three conversions (~2.25 s at 12-bit resolution).
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    sensors->requestTemperatures();
-    float t = sensors->getTempCByIndex(0);
-    if (isfinite(t) && t >= -55.0f && t <= 125.0f && t != 85.0f) {
-      if (!isfinite(getCachedWaterTemperatureC()))
-        publishMessage("Temperature sensor reading recovered");
-      return cacheTemperature(t);
-    }
-    if (attempt < 2) {
-      delay(50);
-      sensors->begin(); // rediscover after a transient disconnect/reset
-      sensors->setResolution(12);
-      sensors->setWaitForConversion(true);
-    }
-  }
-  sensorFound = false; // permit rediscovery on subsequent calls
-  return cacheTemperature(NAN);
-}
-
-bool hasTemperatureSensor() {
-  return sensorFound && isfinite(getCachedWaterTemperatureC());
-}
-
-float getMeasurementTemperatureC() {
-  float measured = getWaterTemperatureC();
-  if (isfinite(measured)) return measured;
-  publishMessage("Temperature sensor unavailable; using configured fallback temperature");
-  return configStore.getMeasTempC();
+bool acquireTemperature(uint32_t maxAge,uint32_t budget,float& out){
+  uint32_t start=millis();
+  do {
+    if(isAbortRequested())return false;
+    auto s=copyTemperatureStatus();if(s.valid&&s.ageMs<=maxAge){out=s.value;return true;}
+    // Do not turn a caller's request into a bypass of the outage backoff.
+    if(current.state==TemperatureState::Backoff && (uint32_t)(millis()-lastAction)<interval)return false;
+    if(s.valid&&s.ageMs>maxAge&&waiting){waiting=false;}
+    const uint32_t elapsed=millis()-start;
+    if(elapsed>=budget)return false;
+    if(current.parasitePower && !converting && budget-elapsed<750)return false;
+    serviceTemperature(millis(),true,budget-elapsed);esp_task_wdt_reset();
+    // delay yields to WiFi/AsyncTCP (including abort); no synchronous DNS/TCP reconnect here.
+    const uint32_t spent=millis()-start;
+    if(spent<budget)delay(budget-spent<10?budget-spent:10);
+  }while((uint32_t)(millis()-start)<budget);
+  auto s=copyTemperatureStatus();if(s.valid&&s.ageMs<=maxAge){out=s.value;return true;}return false;
 }

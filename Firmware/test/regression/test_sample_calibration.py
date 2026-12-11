@@ -23,6 +23,7 @@ methods = ['int ConfigStore::getPendingSampleCalRevolutions',
            'void ConfigStore::setSampleCalRevolutions']
 code = r'''
 #include <cassert>
+const char* motorFailureMessage(const char* m){return m;}
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

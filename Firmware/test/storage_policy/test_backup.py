@@ -24,6 +24,7 @@ class BackupTests(unittest.TestCase):
         calls=[]
         def fetch(url, timeout):
             name=url.rsplit('/',1)[1]; calls.append(name)
+            if name=='recovery-files': return Response(b'{"schema":1,"files":["faults-a.bin"]}')
             if fail and name=='precision.csv': raise TimeoutError('injected interruption')
             return Response(('retained-'+name).encode())
         with patch.dict(sys.modules, {'SCons':types.ModuleType('SCons'), 'SCons.Script':module}), patch('urllib.request.urlopen', fetch), patch('atexit.register'), contextlib.redirect_stdout(io.StringIO()):
@@ -42,7 +43,8 @@ class BackupTests(unittest.TestCase):
             root=Path(d); (root/'data/www').mkdir(parents=True)
             (root/'data/www/app.js').write_text('original')
             result,calls=self.run_script(root)
-            self.assertEqual(calls,FILES)
+            self.assertEqual(calls,FILES+["recovery-files","faults-a.bin"])
+            self.assertEqual((root/"data/diagnostics/faults-a.bin").read_bytes(),b"retained-faults-a.bin")
             for name in FILES:
                 self.assertEqual((root/'data/history'/name).read_bytes(),('retained-'+name).encode())
                 self.assertEqual((root/'build/history_backup'/name).read_bytes(),('retained-'+name).encode())

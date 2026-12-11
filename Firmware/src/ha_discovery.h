@@ -6,6 +6,7 @@
 void publishAllDiscovery();
 void publishAllConfigStates();
 void publishDiagnostics();
+void publishRecoveryMonitoring(bool force=false);
 void handleConfigSet(const char* topic, const char* payload);
 
 // Config state topics for publishing current values

@@ -1,4 +1,5 @@
 #include "retry_selection.h"
+#include "fault_store.h"
 #include <memory>
 #include <new>
 #include "acid_limit.h"
@@ -120,6 +121,8 @@ bool isAbortRequested() { return abortRequested.load(std::memory_order_relaxed);
 // Light yield runs every call (~500ms): WiFi/MQTT/OTA + client cleanup
 // Full broadcastState runs at most every 2s to avoid flooding WebSocket/SPI flash
 static void measurementYield() {
+  serviceTemperature(millis(), !motorsAreMoving());
+  publishRecoveryMonitoring();
   esp_task_wdt_reset();  // Feed watchdog during long measurement operations
   // Rate-limit cleanupClients to 1/s — too frequent during motor loops (every 50ms)
   // can kill clients experiencing brief network blips
@@ -139,6 +142,8 @@ static void measurementYield() {
     broadcastStateLight();  // Zero NVS reads — avoids INT_WDT during measurement
   }
 }
+
+void serviceRecoveryWait() { measurementYield(); }
 
 // MQTT topic buffers
 char topicCmd[50];
@@ -193,6 +198,7 @@ void measureKHWithValidation();
 // Publish a finalized KH result to MQTT, config store, and history
 static void publishKHResult(const KHResult& r, uint32_t completedAt = 0) {
   if (r.rawRun || r.suspect || r.hardwareFault || !isfinite(r.khValue)) return;
+  markMeasurementHealthy();
   storeLastKHResult(r);
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.khValue);
     mqttManager.publish(MQkhValue, mqBuf, true); }
@@ -462,6 +468,7 @@ static void publishDeviationAlert(const KHResult& r, const KHPrediction& pred) {
 // No pruning here: uploading firmware never replaces measurement history.
 static void recordAttempt(const KHResult& r) {
   storeLastKHResult(r);
+  if(!isAbortRequested()&&(!isfinite(r.khValue)||r.hardwareFault))markMeasurementFailed();
   if (!LittleFS.exists("/history")) LittleFS.mkdir("/history");
   File f = LittleFS.open("/history/attempts.csv", "a");
   if (f) {
@@ -472,6 +479,12 @@ static void recordAttempt(const KHResult& r) {
       configStore.getDropVolumeUL());
     f.close();
   } else publishError("Could not save measurement attempt");
+  // Additive provenance sidecar preserves the original attempts.csv column contract.
+  File sources=LittleFS.open("/history/attempt_sources.csv","a");
+  if(sources){sources.printf("%u,%u,%s,%.3f\n",(unsigned)time(nullptr),r.runId,
+    !isfinite(r.measurementTemp)?"unavailable":r.temperatureFromSensor?"sensor":"configured_fallback",r.measurementTemp);sources.close();noteTemperatureProvenance();}
+  else publishError("Could not save measurement temperature source");
+
 }
 
 // Prediction deviation triggers confirmation, not rejection of an otherwise valid fit.
@@ -690,12 +703,25 @@ void calibrateSamplePump();               // forward declaration
 static void runMotorDiagnostic(char mode);
 static void runDispenseTest(char mode);
 
+static uint32_t nextOperationId(){
+  static uint32_t previous=0;uint32_t id=(uint32_t)time(nullptr);
+  if(id<MIN_VALID_EPOCH)id=millis();if(id<=previous)id=previous+1;previous=id;return id;
+}
+
 void processPendingCommand() {
   char cmd = operationControl.take();
   if (cmd == 0) return;
   OperationLeaseEnd release;
+  if(cmd=='S')configStore.setPendingSampleCalRevolutions(0);
+  if(cmd=='t')configStore.setPendingTitrationCalUnits(0);
   if (abortRequested) { publishMessage("Queued operation cancelled"); return; }
-  clearMotorFault();
+  struct OutputGuard { ~OutputGuard(){stopAllMotors();serviceFaultStore(true);} } outputGuard;
+  uint32_t operationId=nextOperationId();
+  if(strchr("tfGsrSWdBCHXYZ",cmd)) {
+    MotorMask mask=strchr("srSWB",cmd)?MotorMask::Sample:strchr("tfGCXYZ",cmd)?MotorMask::Titration:MotorMask::Both;
+    if(!prepareMotorOperation(operationId,mask)){publishError(motorFailureMessage("Operation preflight"));return;}
+    char context[24];snprintf(context,sizeof(context),"command %c",cmd);setMotorOperationContext(operationId,context);
+  }
 
   switch (cmd) {
     case 'R':
@@ -792,7 +818,7 @@ void processPendingCommand() {
       bool fillOk = true;
       int unitsDispensed = runBurstFill(fillOk);  // titrate() auto-enables EN_PIN2
       if (!fillOk) {
-        publishError("Error: titration pump timeout during fill");
+        publishError(motorFailureMessage("during fill"));
       } else {
         publishMessage("Fill done");
       }
@@ -809,10 +835,10 @@ void processPendingCommand() {
       int gStepVol  = max(2, (int)round(gDropUL * gCalU / (gTitV * 1000.0f)));
       float gRPM    = configStore.getGranBurstRPM();
       uint32_t gAccel = configStore.getGranBurstAccel();
-      digitalWrite(EN_PIN2, LOW);
+      if(!enableMotorOutput(false))break;
       delay(MOTOR_ENABLE_DELAY_MS);
       for (int i = 0; i < 5; i++) {
-        if (!titrate(gStepVol, gRPM, false, gAccel)) { publishError("Error: titration pump timeout during Gran burst test"); break; }
+        if (!titrate(gStepVol, gRPM, false, gAccel)) { publishError(motorFailureMessage("during Gran burst test")); break; }
         delay(1000);
       }
       digitalWrite(EN_PIN2, HIGH);
@@ -825,7 +851,7 @@ void processPendingCommand() {
       int wFill = configStore.getSampleCalRevolutions();
       int wRemove = (int)(wFill * 1.5f);
       if (!washSampleVol(wRemove, wFill, configStore.getSamplePumpRPM())) {
-        publishError("Error: sample pump timeout during wash");
+        publishError(motorFailureMessage("during wash"));
       } else {
         publishMessage("Wash done");
       }
@@ -837,7 +863,7 @@ void processPendingCommand() {
       publishMessage("Removing sample");
       int rVol = (int)(configStore.getSampleCalRevolutions() * 1.5f);
       if (!removeSample(rVol, configStore.getSamplePumpRPM())) {
-        publishError("Error: sample pump timeout during remove");
+        publishError(motorFailureMessage("during remove"));
       } else {
         publishMessage("Sample removed");
       }
@@ -883,7 +909,7 @@ void processPendingCommand() {
       if (cwOk) {
         publishMessage("Tube cleaning done");
       } else {
-        publishError("Tube cleaning failed (stall/timeout)");
+        publishError(motorFailureMessage("Tube cleaning"));
       }
       break;
     }
@@ -917,7 +943,7 @@ static void runMotorDiagnostic(char mode) {
   bool doSample  = (mode == 'd' || mode == 'B');
   bool doTitrate = (mode == 'd' || mode == 'C');
 
-  abortRequested = false;
+  if(abortRequested)return;
 
   struct RampResult { float maxRPM; bool aborted; };
   RampResult sResult = {0, false};
@@ -989,7 +1015,9 @@ static void runMotorDiagnostic(char mode) {
 
 void publishError(const char* errorMessage) {
   if (!errorMessage || errorMessage[0] == '\0') return;
-  mqttManager.publish(MQerr, errorMessage);
+  recordControllerError(errorMessage);
+  auto recovery=copyRecoveryStatus();
+  mqttManager.publish(MQerr, recovery.lastError, true);
   broadcastError(errorMessage);
 }
 
@@ -1084,7 +1112,7 @@ void calibrateSamplePump() {
     if (!washSampleVol(removeRevs, fillRevs, sampRpm,
                        (w == numWashes - 1) ? calScavRevs : 0)) {
       clearMultiWashContext();
-      publishError("Error: sample pump timeout during calibration");
+      publishError(motorFailureMessage("during calibration"));
       broadcastProgress(100);
       return;
     }
@@ -1140,7 +1168,7 @@ void calibrateTitrationPump() {
            progLen, totalUnits, mlEst);
   publishMessage(buf);
   broadcastProgress(0);
-  abortRequested = false;  // clear any stale abort before the replay
+  if(abortRequested)return; // cancellation remains authoritative after preflight
 
   float fastRPM      = configStore.getFastPhaseRPM();
   float granRPM      = configStore.getGranBurstRPM();
@@ -1155,7 +1183,7 @@ void calibrateTitrationPump() {
     bool ok = gran ? titrate(stepVol, granRPM, false, granAccel)
                    : titrate(stepVol, fastRPM);
     if (!ok) {
-      publishError("Error: titration pump timeout during calibration");
+      publishError(motorFailureMessage("during calibration"));
       if (units > 0) subtractHCl(units);
       units = 0;
       digitalWrite(EN_PIN2, HIGH);
@@ -1217,7 +1245,7 @@ void calibrateTitrationPump() {
 static const int DISPENSE_TEST_UNITS = 7500;
 
 static void runDispenseTest(char mode) {
-  abortRequested = false;
+  if(abortRequested)return;
   float calU = (float)configStore.getCalUnits();
   float titV = configStore.getTitrationVolume();
   if (calU <= 0 || titV <= 0) {
@@ -1272,9 +1300,8 @@ static void runDispenseTest(char mode) {
   digitalWrite(EN_PIN2, HIGH);
 
   if (!ok) {
-    publishError("Error: titration pump timeout during dispense test");
+    publishError(motorFailureMessage("during dispense test"));
   } else if (abortRequested) {
-    abortRequested = false;
     snprintf(buf, sizeof(buf), "Dispense test aborted at %d units", dispensed);
     publishMessage(buf);
   } else {
@@ -1354,10 +1381,8 @@ KHResult measureKH() {
   result.crossValDiff = NAN;
   result.granSlopeRatio = NAN;
   result.measurementTemp = NAN;
-  result.runId = (uint32_t)time(nullptr);
-  if (result.runId < MIN_VALID_EPOCH) result.runId = millis();
+  result.runId = nextOperationId();
   result.rawRun = rawMeasurementActive;
-  clearMotorFault();
 
   // Re-entrancy guard: prevent concurrent measurements
   if (isMeasuringKH) {
@@ -1365,7 +1390,8 @@ KHResult measureKH() {
     return result;
   }
   isMeasuringKH = true;
-
+  setLoopHint("kh:measure");
+  struct MeasurementOutputs { ~MeasurementOutputs(){stopAllMotors();serviceFaultStore(true);setLoopHint("kh:complete");} } outputGuard;
   // A failed attempt must not inherit the previous attempt's analysis curve.
   TitrationPoint emptyAnalysis = {};
   storeAnalysisPoints(&emptyAnalysis, 0);
@@ -1373,9 +1399,20 @@ KHResult measureKH() {
   // Start a fresh titration-step recording for this run (persisted on success).
   g_titrProgramLen = 0;
   g_titrProgramTrunc = false;
+  units = 0;
+  broadcastTitrationStart();
+
+  if(!prepareMotorOperation(result.runId,MotorMask::Both)) {
+    result.hardwareFault=hasMotorFault();publishError(motorFailureMessage("Measurement preflight"));
+    isMeasuringKH=false;setMeasPhase(0);return result;
+  }
+  setMotorOperationContext(result.runId,"measurement prefill");
 
   // Read water temperature from sensor (or use default if no sensor)
-  float waterTemp = getMeasurementTemperatureC();
+  float waterTemp=NAN;
+  const bool sensorTemperature=acquireTemperature(120000,3000,waterTemp);
+  if(!sensorTemperature){waterTemp=configStore.getMeasTempC();publishMessage("Temperature sensor unavailable; using configured fallback temperature");}
+  MeasurementTemperatureScope fixedTemperature(waterTemp);
   if (!isfinite(waterTemp)) {
     publishError("Temperature and configured fallback invalid; measurement cancelled");
     isMeasuringKH = false; setMeasPhase(0);
@@ -1383,6 +1420,7 @@ KHResult measureKH() {
   }
   currentMeasurementTemperatureC = waterTemp;
   result.measurementTemp = waterTemp;
+  result.temperatureFromSensor = sensorTemperature;
   updateNernstTempCorrection(waterTemp);  // Adjust calibration slopes for measurement temperature
   Serial.printf("Water temperature: %.1f °C%s\n", waterTemp,
                 hasTemperatureSensor() ? "" : " (configured fallback)");
@@ -1394,12 +1432,9 @@ KHResult measureKH() {
   setStabNoiseCaptureEnabled(true);  // Capture clean probe noise at the settled start-pH only
   resetADCFilter();      // Clear stale EMA state from previous measurement
 
-  broadcastTitrationStart();  // Signal dashboard to clear live pH chart
   int errorflag = 0;
-  units = 0;
   unsigned long measStartMs = millis();
   const char* errorMessage = "";
-  publishError("");  // Clear previous error
 
   // Track WiFi RSSI range during measurement
   int8_t rssiMin = 127, rssiMax = -127;
@@ -1432,7 +1467,7 @@ KHResult measureKH() {
   bool fillOk = true;
   int fillUnits = runBurstFill(fillOk);
   if (!fillOk) {
-    publishError("Error: titration pump timeout during prefill");
+    publishError(motorFailureMessage("during prefill"));
     if (fillUnits > 0) subtractHCl(fillUnits);  // account for acid dispensed before timeout
     digitalWrite(EN_PIN2, HIGH);
     isMeasuringKH = false; setMeasPhase(0);
@@ -1448,7 +1483,7 @@ KHResult measureKH() {
     for (int i = 0; i < 5; i++) {
       if (abortRequested) break;  // honor abort promptly during tip-clear
       if (!titrate(burstStep, burstRPM, false, burstAccel)) {
-        publishError("Error: titration pump timeout during tip clear");
+        publishError(motorFailureMessage("during tip clear"));
         // account for fill + completed bursts dispensed before the timeout
         if (fillUnits + burstUnits > 0) subtractHCl(fillUnits + burstUnits);
         digitalWrite(EN_PIN2, HIGH);
@@ -1463,6 +1498,7 @@ KHResult measureKH() {
   // later abort returns early before the final subtractHCl.
   if (fillUnits + burstUnits > 0) subtractHCl(fillUnits + burstUnits);
   // Keep titration motor enabled after fill to prevent suckback
+  setMotorOperationContext(result.runId,"sample wash");
   publishMessage("Taking sample");
   int sampleFillRevs = configStore.getSampleCalRevolutions();
   int sampleRemoveRevs = (int)(sampleFillRevs * 1.5f);
@@ -1479,8 +1515,8 @@ KHResult measureKH() {
                        (w == numWashes - 1) ? scavRevs : 0)) {
       clearMultiWashContext();
       static char washErr[64];
-      snprintf(washErr, sizeof(washErr), "Error: sample pump timeout during wash (%d/%d)", w + 1, numWashes);
-      publishError(washErr);
+      snprintf(washErr, sizeof(washErr), "Sample wash failed (%d/%d)", w + 1, numWashes);
+      publishError(motorFailureMessage(washErr));
       digitalWrite(EN_PIN2, HIGH);  // titration driver was left enabled after fill
       isMeasuringKH = false; setMeasPhase(0);
       return result;
@@ -1530,7 +1566,7 @@ KHResult measureKH() {
     bool rinse2 = washSampleVol(sampleRemoveRevs, sampleFillRevs, sampRpm, scavRevs);
     clearMultiWashContext();
     if (!rinse1 || !rinse2) {
-      publishError("Warning: sample pump timeout during extra rinse");
+      publishError(motorFailureMessage("during extra rinse"));
       errorflag = 1;
     }
     delay(100);
@@ -1608,6 +1644,7 @@ KHResult measureKH() {
       return p;
     };
     setMeasPhase(2);  // titrate phase
+    setMotorOperationContext(result.runId,"fast titration");
     publishMessage("Fast titration");
 
     // Data point storage — declared early so fast-phase can store points near endpoint
@@ -1619,7 +1656,7 @@ KHResult measureKH() {
     while (pH > fastPH && units < maxUnits && errorflag == 0) {
       int batch = boundedAcidStep(computeFastBatch(pH, fastPH, fastBatchMax, fastBatchMin), units, maxUnits);
       if (!titrate(batch, fastRPM)) {
-        errorMessage = "Error: titration pump timeout in fast phase";
+        errorMessage = motorFailureMessage("Fast titration");
         errorflag = 1;
         break;
       }
@@ -1721,9 +1758,10 @@ KHResult measureKH() {
         // Medium zone (pH above Gran region): large steps, rough tracking only
         // No stabilization needed — we just need to detect when to enter Gran zone
         curPhase = 1;
+        setMotorOperationContext(result.runId,"precise titration");
         stepVol = boundedAcidStep(cachedMediumStepVol, units, maxUnits);
         if (!titrate(stepVol, fastRPM)) {
-          errorMessage = "Error: titration pump timeout in precise phase";
+          errorMessage = motorFailureMessage("Precise titration");
           errorflag = 1;
           break;
         }
@@ -1741,9 +1779,10 @@ KHResult measureKH() {
       } else {
         // Gran zone (pH below GRAN_REGION_PH): smaller steps, stabilization, accurate readings
         curPhase = 2;
+        setMotorOperationContext(result.runId,"Gran titration");
         stepVol = boundedAcidStep(cachedGranStepVol, units, maxUnits);
         if (!titrate(stepVol, cachedGranRPM, false, cachedGranAccel)) {
-          errorMessage = "Error: titration pump timeout in Gran zone";
+          errorMessage = motorFailureMessage("Gran titration");
           errorflag = 1;
           break;
         }
@@ -2078,23 +2117,23 @@ KHResult measureKH() {
     subtractHCl(units);
   }
 
-  // Titration driver thermal check — the driver stays energized for the whole
-  // titration (25+ min; longer on back-to-back precision-test runs). Overtemp
-  // flags a shutdown; neither software step count nor this register measures liquid delivery.
-  if (isTMCDetected()) {
-    uint32_t drv = getTitrateDrvStatus();
-    if (drv & 0x2) {
-      publishError("Warning: titration driver overtemperature shutdown observed");
-    } else if (drv & 0x1) {
-      publishError("Warning: titration driver overtemperature prewarning observed");
-    }
-  }
+  // Every observed shutdown or unavailable UART is latched before any cleanup.
+  setMotorOperationContext(result.runId,"post-titration health check");
+  if(!hasMotorFault() && !abortRequested && !verifyTitrationDriver())
+    publishError(motorFailureMessage("Post-titration health check"));
 
+  if(hasMotorFault() || abortRequested) {
+    stopAllMotors();stopStirrer();
+    recordRecoveryEvent("Cleanup skipped: prior fault or cancellation; next run requires fresh prewash");
+    publishMessage("Cleanup skipped: prior fault or cancellation");
+  } else { do {
+    setMotorOperationContext(result.runId,"post-wash");
   // Anti-suckback: small reverse to prevent drip from titration nozzle.
   // Must go through FastAccelStepper — raw digitalWrite pulses never reach
   // the driver because the pins are routed to the RMT peripheral.
   titrationAntiSuckback(ANTI_SUCKBACK_STEPS);
   digitalWrite(EN_PIN2, HIGH);
+  if(hasMotorFault() || abortRequested){stopStirrer();recordRecoveryEvent("Cleanup stopped after anti-suckback failure/cancellation");break;}
 
   Serial.println("Stopping stirrer (post-titration)");
   stopStirrer();
@@ -2117,12 +2156,14 @@ KHResult measureKH() {
   int postFillRevs = configStore.getSampleCalRevolutions();
   int postRemoveRevs = (int)(postFillRevs * (1.5f + hclPart));
   if (!washSampleVol(postRemoveRevs, postFillRevs, configStore.getSamplePumpRPM())) {
-    publishError("Warning: sample pump timeout during post-wash");
+    publishError(motorFailureMessage("during post-wash"));
     errorflag = 1;
     // Incomplete wash risks contaminating the NEXT measurement — reduce the
     // published confidence so the result is visibly marked as unreliable
     if (!isnan(result.khValue)) result.confidence *= 0.8f;
   }
+
+  if(hasMotorFault() || abortRequested){stopStirrer();recordRecoveryEvent("Post-wash verification skipped after fault/cancellation");break;}
 
   // Post-wash pH verification: quick check to detect incomplete wash
   startStirrer();
@@ -2135,7 +2176,10 @@ KHResult measureKH() {
     publishError(postBuf);
   }
 
+  } while(false); }
+
   unsigned long elapsed = (millis() - measStartMs) / 1000;
+  if(hasMotorFault() || abortRequested)errorflag=1;
   char doneBuf[48];
   if (errorflag == 0) {
     snprintf(doneBuf, sizeof(doneBuf), "Done! (%lum %lus)", elapsed / 60, elapsed % 60);
@@ -2200,6 +2244,7 @@ void setup() {
   pinMode(STEP_PIN1, OUTPUT);
   pinMode(DIR_PIN1, OUTPUT);
   pinMode(EN_PIN2, OUTPUT);
+  digitalWrite(EN_PIN1,HIGH);digitalWrite(EN_PIN2,HIGH);
   pinMode(STEP_PIN2, OUTPUT);
   pinMode(DIR_PIN2, OUTPUT);
   initMotors();
@@ -2228,6 +2273,7 @@ void setup() {
   // Minimal work only — no WiFi reconnection (autoReconnect handles it on Core 0),
   // no MQTT reconnection (blocking TCP connect triggers INT_WDT).
   setMotorYieldCallback([]() {
+    publishRecoveryMonitoring();
     // MQTT: service existing connection only (non-blocking packet processing)
     if (mqttManager.isConnected()) {
       mqttManager.getClient().loop();
@@ -2310,6 +2356,9 @@ void setup() {
   }
 
   // --- STA mode: full operation ---
+  serviceTemperature(millis(), !motorsAreMoving());
+  serviceFaultStore(motorOutputsDisabled());
+  publishRecoveryMonitoring();
 
   // MQTT with LWT
   mqttManager.begin();
@@ -2372,13 +2421,14 @@ void setup() {
     char bootBuf[96];
     snprintf(bootBuf, sizeof(bootBuf), "BOOT %s (reason=%d, heap=%u)", FW_BUILD, reason, ESP.getFreeHeap());
     publishMessage(bootBuf);
-    if (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT) {
+    if (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT ||
+        reason == ESP_RST_WDT || reason == ESP_RST_BROWNOUT) {
       // Build persistent crash info from RTC hints — stays in UI until clean boot
       const char* hint = getMotorCrashHint();
       const char* fsHint = getFSCrashHint();
       const char* loopHint = getLoopCrashHint();
       if (hint) {
-        snprintf(lastCrashInfo, sizeof(lastCrashInfo), "motor: %s", hint);
+        snprintf(lastCrashInfo, sizeof(lastCrashInfo), "last active motor operation: %s", hint);
       } else if (fsHint) {
         snprintf(lastCrashInfo, sizeof(lastCrashInfo), "FS: %s", fsHint);
       } else if (loopHint) {
@@ -2386,7 +2436,17 @@ void setup() {
       } else {
         snprintf(lastCrashInfo, sizeof(lastCrashInfo), "reason=%d (no hint)", reason);
       }
-      publishMessage(lastCrashInfo);
+      const bool interruptedKH=loopHint &&
+        (!strcmp(loopHint,"kh:measure") || !strcmp(loopHint,"sched:measure"));
+      if(interruptedKH)markMeasurementFailed();
+      const char* cause=reason==ESP_RST_PANIC?"panic":reason==ESP_RST_BROWNOUT?"brownout":"watchdog";
+      char resetError[192];
+      snprintf(resetError,sizeof(resetError),"Unexpected %s reset (%d)%s; %s",cause,reason,
+        interruptedKH?" interrupted KH measurement":"",lastCrashInfo);
+      // Panic bypasses normal error handling. Report on the next boot through
+      // the durable error channel; retained HA state is republished on connect.
+      publishError(resetError);
+      serviceFaultStore(motorOutputsDisabled());
     }
     clearMotorCrashHint();
     clearLoopHint();
@@ -2450,6 +2510,9 @@ void loop() {
   }
 
   // --- STA mode: full operation ---
+  serviceTemperature(millis(), !motorsAreMoving());
+  serviceFaultStore(motorOutputsDisabled());
+  publishRecoveryMonitoring();
   processPendingCommand();
   setLoopHint("wifi.loop");
   wifiManager.loop();
@@ -2504,6 +2567,7 @@ void loop() {
     // New entity states (measuring, next_measurement) published in first diagnostics cycle
 
     discoveryPublished = true;
+    publishRecoveryMonitoring(true);
   }
 
   // Broadcast state to WebSocket clients:

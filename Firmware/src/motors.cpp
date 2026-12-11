@@ -2,6 +2,8 @@
 #include <esp_task_wdt.h>
 #include <FastAccelStepper.h>
 #include "motors.h"
+#include "fault_store.h"
+#include <time.h>
 #include "mqtt_manager.h"
 #include "stirrer.h"
 #include "tmc_driver.h"
@@ -33,19 +35,52 @@ static FastAccelStepper* sampleStepper = nullptr;
 static FastAccelStepper* titrateStepper = nullptr;
 
 static bool motorFault = false;
+static uint8_t faultedDrivers=0;
 static bool driverChecked[2] = {false, false};
 static unsigned long driverCheckedAt[2] = {0, 0};
 bool hasMotorFault() { return motorFault; }
-void clearMotorFault() {
-  motorFault = false;
-  driverChecked[0] = driverChecked[1] = false;
+static MotorFaultRecord moveContext;
+static bool moving = false;
+bool motorsAreMoving() { return moving; }
+bool motorOutputsDisabled() { return digitalRead(EN_PIN1)==HIGH && digitalRead(EN_PIN2)==HIGH; }
+void stopAllMotors() {
+  digitalWrite(EN_PIN1,HIGH); digitalWrite(EN_PIN2,HIGH);
+  if(sampleStepper && sampleStepper->isRunning()) sampleStepper->forceStopAndNewPosition(sampleStepper->getCurrentPosition());
+  if(titrateStepper && titrateStepper->isRunning()) titrateStepper->forceStopAndNewPosition(titrateStepper->getCurrentPosition());
+  moving=false;
+}
+void setMotorOperationContext(uint32_t runId,const char* phase) {
+  moveContext={};moveContext.runId=runId;
+  snprintf(moveContext.phase,sizeof(moveContext.phase),"%s",phase);
+}
+static void resetMoveEvidence(){
+  uint32_t id=moveContext.runId;char phase[sizeof(moveContext.phase)];memcpy(phase,moveContext.phase,sizeof(phase));
+  moveContext={};moveContext.runId=id;memcpy(moveContext.phase,phase,sizeof(phase));
+}
+static bool failMotor(FastAccelStepper* stepper, MotorFaultCode code) {
+  stopAllMotors(); clearMotorCrashHint();
+  if(code!=MotorFaultCode::Aborted && code!=MotorFaultCode::Blocked) {
+    motorFault=true;
+    if(stepper)moveContext.motor=stepper==sampleStepper?MotorId::Sample:MotorId::Titration;
+    faultedDrivers|=moveContext.motor==MotorId::Sample?1:2;
+    moveContext.code=code; moveContext.uptimeMs=millis();
+    time_t ts=time(nullptr); moveContext.timestamp=ts>1600000000?(uint32_t)ts:0;
+    recordMotorFault(moveContext);
+  }
+  return false;
+}
+const char* motorFailureMessage(const char* phase) {
+  static char message[192]; auto s=copyRecoveryStatus();
+  snprintf(message,sizeof(message),"%s: %s",phase,
+      motorFault?motorFaultName(s.first.code):"cancelled");
+  return message;
 }
 
 // UART is rate-limited per driver, including across tiny titration moves.
 // Missing UART feedback is a monitoring failure, not a claimed physical shutdown.
 static bool checkDriver(FastAccelStepper* stepper, bool force = false) {
-  if (motorFault) return false;
-  if (!isTMCDetected()) return true; // Legacy non-UART hardware has no feedback.
+  if (motorFault) return failMotor(stepper, MotorFaultCode::Blocked);
+  if (!isMotorUARTRequired(stepper == sampleStepper)) return true; // Legacy non-UART hardware has no feedback.
   const bool sample = stepper == sampleStepper;
   const int i = sample ? 0 : 1;
   if (!force && driverChecked[i] && millis()-driverCheckedAt[i] < 500) return true;
@@ -53,17 +88,16 @@ static bool checkDriver(FastAccelStepper* stepper, bool force = false) {
   const bool valid = readMotorDriverStatus(sample, status);
   driverCheckedAt[i] = millis(); driverChecked[i] = true;
   if (!valid || MotorSchedulePolicy::driverShutdown(status)) {
-    motorFault = true;
-    Serial.printf("Motor fault (%s): %s, DRV_STATUS=0x%08lX\n",
-                  sample ? "sample" : "titrate", valid ? "driver shutdown" : "UART status unavailable",
-                  (unsigned long)status);
-    return false;
+    moveContext.uartValid=valid; moveContext.driverStatus=status;
+    return failMotor(stepper,valid?MotorFaultCode::DriverShutdown:MotorFaultCode::UartUnavailable);
   }
+  moveContext.uartValid=true; moveContext.driverStatus=status;
   return true;
 }
 
 bool verifyTitrationDriver() {
-  if (!titrateStepper) { motorFault = true; return false; }
+  moveContext.motor=MotorId::Titration;
+  if (!titrateStepper) return failMotor(titrateStepper,MotorFaultCode::Uninitialized);
   return checkDriver(titrateStepper, true);
 }
 
@@ -74,6 +108,61 @@ static inline uint32_t rpmToHz(float rpm) {
 static MotorYieldCallback yieldCb = nullptr;
 static MotorProgressCallback progressCb = nullptr;
 static MotorAbortCallback abortCb = nullptr;
+
+bool prepareMotorOperation(uint32_t runId, MotorMask required) {
+  stopAllMotors(); refreshMotorDriverModes();
+  auto previous=copyRecoveryStatus();
+  if(previous.motorFault)faultedDrivers|=previous.first.motor==MotorId::Sample?1:2;
+  required=(MotorMask)((unsigned)required|faultedDrivers);
+  beginFaultAttempt(runId); setMotorOperationContext(runId,"preflight");
+  // Both software queues must be idle before lifting the global interlock.
+  for(int i=0;i<2;++i){auto* stepper=i==0?sampleStepper:titrateStepper;
+    if(stepper&&stepper->isRunning()){
+      uint32_t since=millis();
+      while(stepper->isRunning()&&(uint32_t)(millis()-since)<250){esp_task_wdt_reset();if(yieldCb)yieldCb();delay(10);}
+      if(stepper->isRunning())return failMotor(stepper,MotorFaultCode::QueueNotIdle);
+    }
+  }
+  moveContext.stepsValid=false; moveContext.uartValid=false; moveContext.elapsedMs=0;
+  setRecoveryInProgress(true);
+  for(int i=0;i<2;++i) {
+    if(!((unsigned)required & (1U<<i)))continue;
+    moveContext.motor=i==0?MotorId::Sample:MotorId::Titration;
+    FastAccelStepper* stepper=i==0?sampleStepper:titrateStepper;
+    if(!stepper){setRecoveryInProgress(false);return failMotor(stepper,MotorFaultCode::Uninitialized);}
+    if(stepper->isRunning()){setRecoveryInProgress(false);return failMotor(stepper,MotorFaultCode::QueueNotIdle);}
+    if(!isMotorUARTRequired(i==0))continue;
+    bool ok=false; uint32_t started=millis(); const uint32_t offsets[]={0,1000,5000};
+    for(int attempt=0;attempt<3;++attempt) {
+      while((uint32_t)(millis()-started)<offsets[attempt]) {
+        if(abortCb && abortCb()){setRecoveryInProgress(false);return failMotor(stepper,MotorFaultCode::Aborted);}
+        esp_task_wdt_reset(); if(yieldCb)yieldCb(); delay(10);
+      }
+      if(abortCb && abortCb()){setRecoveryInProgress(false);return failMotor(stepper,MotorFaultCode::Aborted);}
+      uint32_t status=0; bool valid=readMotorDriverStatus(i==0,status);
+      moveContext.uartValid=valid;moveContext.driverStatus=status;
+      if(valid && MotorSchedulePolicy::driverShutdown(status)) {
+        setRecoveryInProgress(false);return failMotor(stepper,MotorFaultCode::DriverShutdown);
+      }
+      if(valid){
+        if(!reconfigureMotorDriver(i==0)){setRecoveryInProgress(false);return failMotor(stepper,MotorFaultCode::Configuration);}
+        ok=true;break;
+      }
+    }
+    if(!ok){setRecoveryInProgress(false);return failMotor(stepper,MotorFaultCode::UartUnavailable);}
+  }
+  if(abortCb && abortCb()){setRecoveryInProgress(false);return false;}
+  motorFault=false;faultedDrivers=0;driverChecked[0]=driverChecked[1]=false;
+  motorRecoverySucceeded();return true;
+}
+bool enableMotorOutput(bool sample) {
+  moveContext.motor=sample?MotorId::Sample:MotorId::Titration;
+  auto* stepper=sample?sampleStepper:titrateStepper;
+  if(abortCb && abortCb())return failMotor(stepper,MotorFaultCode::Aborted);
+  if(!stepper)return failMotor(stepper,MotorFaultCode::Uninitialized);
+  if(!checkDriver(stepper,true))return false;
+  digitalWrite(sample?EN_PIN1:EN_PIN2,LOW);return true;
+}
 
 // Blocking delay that yields to WiFi/MQTT/OTA, preventing connection starvation
 static void yieldingDelay(unsigned long ms) {
@@ -157,43 +246,52 @@ static bool waitForStepper(FastAccelStepper* stepper, unsigned long timeoutMs,
       if (pct != lastPct) { lastPct = pct; progressCb(pct); }
     }
 
+    moveContext.elapsedMs=millis()-startTime;
+    moveContext.emittedSteps=(int32_t)((uint32_t)stepper->getCurrentPosition()-(uint32_t)startPos);
     if (!checkDriver(stepper) || (abortCb && abortCb())) {
-      stepper->forceStopAndNewPosition(stepper->getCurrentPosition());
-      return false;
+      return failMotor(stepper,motorFault?MotorFaultCode::Blocked:MotorFaultCode::Aborted);
     }
     if (millis() - startTime > timeoutMs) {
-      motorFault = true;
-      stepper->forceStopAndNewPosition(stepper->getCurrentPosition());
-      return false;
+      moveContext.elapsedMs=millis()-startTime;
+      moveContext.emittedSteps=(int32_t)((uint32_t)stepper->getCurrentPosition()-(uint32_t)startPos);
+      return failMotor(stepper,MotorFaultCode::Timeout);
     }
     delay(50);
   }
-  return !(abortCb && abortCb()) && checkDriver(stepper);
+  if(abortCb && abortCb())return failMotor(stepper,MotorFaultCode::Aborted);
+  return checkDriver(stepper);
 }
 
 // Checks command acceptance and software pulse accounting only: this cannot
 // establish rotor motion, pump displacement, or liquid delivery.
 static bool executeMove(FastAccelStepper* stepper, int32_t steps,
                         unsigned long timeout, bool progress = false) {
-  if (!stepper) { motorFault = true; return false; }
-  if ((abortCb && abortCb()) || !checkDriver(stepper)) return false;
-  int32_t start = stepper->getCurrentPosition();
-  int result = stepper->move(steps);
-  if (result != 0) { motorFault = true; return false; }
-  if (!waitForStepper(stepper, timeout, start, progress)) return false;
-  // Unsigned subtraction avoids signed overflow when the position wraps.
-  int32_t emitted = (int32_t)((uint32_t)stepper->getCurrentPosition() - (uint32_t)start);
-  bool ok = MotorSchedulePolicy::moveCompleted(result, false, false, motorFault, emitted, steps);
-  if (!ok) motorFault = true;
-  return ok;
+  moveContext.stepsValid=false;moveContext.uartValid=false;moveContext.commandResult=0;
+  moveContext.elapsedMs=0;moveContext.deadlineMs=timeout;moveContext.requestedSteps=steps;moveContext.emittedSteps=0;
+  if (!stepper) return failMotor(stepper,MotorFaultCode::Uninitialized);
+  if(abortCb && abortCb())return failMotor(stepper,MotorFaultCode::Aborted);
+  if(!checkDriver(stepper))return false;
+  int32_t start=stepper->getCurrentPosition();
+  int result=stepper->move(steps);moveContext.commandResult=result;
+  if(result!=0)return failMotor(stepper,MotorFaultCode::CommandRejected);
+  moveContext.stepsValid=true;moving=true;
+  bool ok=waitForStepper(stepper,timeout,start,progress);moving=false;
+  if(!ok)return false;
+  int32_t emitted=(int32_t)((uint32_t)stepper->getCurrentPosition()-(uint32_t)start);
+  moveContext.emittedSteps=emitted;
+  if(emitted!=steps)return failMotor(stepper,MotorFaultCode::IncompleteSteps);
+  clearMotorCrashHint();return true;
 }
 
 static bool runSamplePump(int volume, bool forward, float speedRpm) {
-  if (!sampleStepper || volume < 0 || !isfinite(speedRpm) || speedRpm <= 0 ||
-      volume > INT32_MAX / STEPS_PER_REVOLUTION) { motorFault = true; return false; }
+  resetMoveEvidence();
+  moveContext.motor=MotorId::Sample;
+  if(!sampleStepper)return failMotor(sampleStepper,MotorFaultCode::Uninitialized);
+  if (volume < 0 || !isfinite(speedRpm) || speedRpm <= 0 ||
+      volume > INT32_MAX / STEPS_PER_REVOLUTION) { return failMotor(sampleStepper,MotorFaultCode::InvalidRequest); }
   { char hint[48]; snprintf(hint, sizeof(hint), "%s %d revs", forward ? "takeSample" : "removeSample", volume); setCrashHint(hint); }
+  if(!enableMotorOutput(true))return false;
   mqttManager.setMotorMode(true);
-  digitalWrite(EN_PIN1, LOW);
   delay(MOTOR_ENABLE_DELAY_MS);
   bool ok = true;
   if (forward != lastSampleDirection) {
@@ -268,13 +366,16 @@ bool washSampleVol(int removeRevs, int fillRevs, float speedRpm, int scavengeRev
 }
 
 bool titrate(int volume, float speedRpm, bool noAccel, uint32_t accelOverride) {
+  resetMoveEvidence();
+  moveContext.motor=MotorId::Titration;
   { char hint[48]; snprintf(hint, sizeof(hint), "titrate %d units", volume);
     setCrashHint(hint); }
-  if (!titrateStepper || volume < 0 || !isfinite(speedRpm) || speedRpm <= 0 ||
-      volume > INT32_MAX / MOTOR_STEPS_PER_UNIT) { motorFault = true; return false; }
+  if(!titrateStepper)return failMotor(titrateStepper,MotorFaultCode::Uninitialized);
+  if (volume < 0 || !isfinite(speedRpm) || speedRpm <= 0 ||
+      volume > INT32_MAX / MOTOR_STEPS_PER_UNIT) { return failMotor(titrateStepper,MotorFaultCode::InvalidRequest); }
   // Only add enable settle delay if motor wasn't already on
   if (digitalRead(EN_PIN2) != LOW) {
-    digitalWrite(EN_PIN2, LOW);
+    if(!enableMotorOutput(false))return false;
     delay(MOTOR_ENABLE_DELAY_MS);
   }
 
@@ -295,7 +396,7 @@ bool titrate(int volume, float speedRpm, bool noAccel, uint32_t accelOverride) {
   mqttManager.setMotorMode(false);
 
   if (!ok) {
-    Serial.println("ERROR: Titration stopped (timeout or abort)!");
+    Serial.println(motorFailureMessage("Titration stopped"));
     // Emergency disable — caller normally manages EN_PIN2 but we stop here
     digitalWrite(EN_PIN2, HIGH);
     return false;
@@ -311,6 +412,7 @@ bool titrate(int volume, float speedRpm, bool noAccel, uint32_t accelOverride) {
 // RMT/MCPWM peripheral via the GPIO matrix, so raw digitalWrite() pulses
 // never reach the driver. Caller keeps EN_PIN2 enabled until this returns.
 void titrationAntiSuckback(int steps) {
+  if(motorFault || (abortCb && abortCb())){stopAllMotors();return;}
   if (!titrateStepper || steps <= 0) return;
   titrateStepper->setSpeedInHz(rpmToHz(MOTOR_START_RPM));
   titrateStepper->setAcceleration(100000);
@@ -329,16 +431,18 @@ bool motorRampTest(bool isSample, float startRPM, float maxRPM, float stepRPM,
                    uint32_t accel) {
   uint8_t enPin = isSample ? EN_PIN1 : EN_PIN2;
   FastAccelStepper* stepper = isSample ? sampleStepper : titrateStepper;
+  resetMoveEvidence();moveContext.motor=isSample?MotorId::Sample:MotorId::Titration;
+  if(!stepper)return failMotor(stepper,MotorFaultCode::Uninitialized);
 
-  if (!stepper || !stoppedAtRPM || !isfinite(startRPM) || !isfinite(maxRPM) ||
+  if (!stoppedAtRPM || !isfinite(startRPM) || !isfinite(maxRPM) ||
       !isfinite(stepRPM) || startRPM <= 0 || maxRPM < startRPM || stepRPM <= 0 ||
       revsPerStep <= 0 || revsPerStep > INT32_MAX / STEPS_PER_REVOLUTION) {
-    motorFault = true; return false;
+    return failMotor(stepper,MotorFaultCode::InvalidRequest);
   }
   *stoppedAtRPM = 0;
 
   mqttManager.setMotorMode(true);
-  digitalWrite(enPin, LOW);
+  if(!enableMotorOutput(isSample)){mqttManager.setMotorMode(false);return false;}
   delay(MOTOR_ENABLE_DELAY_MS);
 
   for (float rpm = startRPM; rpm <= maxRPM; rpm += stepRPM) {

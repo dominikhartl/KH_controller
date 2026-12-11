@@ -14,6 +14,7 @@ struct KHResult {
   bool suspect;
   bool hardwareFault;
   float measurementTemp;
+  bool temperatureFromSensor;
   float khValue;       // NAN on error (selected method's result)
   float khGran;        // Gran KH (NAN if unavailable)
   float khEndpoint;    // Fixed-pH endpoint KH (NAN if unavailable)

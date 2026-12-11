@@ -455,6 +455,14 @@
         <div><strong id="sys-stat-probe" class="ss-state"><span>--</span></strong> probe</div>
         <div><strong id="sys-stat-network" class="ss-state"><span>--</span></strong> network</div>
       </div>
+      <details class="accordion">
+        <summary>Pump driver monitoring</summary>
+        <p class="hint">Use Required UART for TMC2209 drivers. Legacy disables UART monitoring and is only for hardware without UART. Changes apply at the next operation.</p>
+        <label>Sample driver <select id="cfg-sample_driver_mode"><option value="0">Auto-detect (required until identified)</option><option value="1">Required UART</option><option value="2">Legacy — unmonitored</option></select></label>
+        <label>Titration driver <select id="cfg-titrate_driver_mode"><option value="0">Auto-detect (required until identified)</option><option value="1">Required UART</option><option value="2">Legacy — unmonitored</option></select></label>
+      </details>
+      <div id="recovery-status" role="status" class="hint"></div>
+      <div id="fault-status" role="status" class="crash-card" hidden></div>
       <div id="last-crash" class="crash-card" style="display:none"></div>
     </div>
 
@@ -462,6 +470,7 @@
       <div class="card-title">Export</div>
       <div class="export-row">
         <a class="export-btn" href="/api/export.csv" download="kh_history.csv">Export History (.csv)</a>
+        <a class="export-btn" href="/api/recovery" download="kh_recovery.json">Recovery diagnostics (.json)</a>
         <a class="export-btn" href="/api/diagnostics" download="kh_diagnostics.json">Diagnostics (.json)</a>
       </div>
     </div>
@@ -484,6 +493,6 @@
 
   <script src="chart.min.js?v=3"></script>
   <script src="activity-log.js?v=1"></script>
-  <script src="app.js?v=66"></script>
+  <script src="app.js?v=67"></script>
 </body>
 </html>

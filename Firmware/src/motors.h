@@ -3,7 +3,14 @@
 #include <stdint.h>
 
 bool hasMotorFault();
-void clearMotorFault();
+enum class MotorMask : uint8_t { Sample=1, Titration=2, Both=3 };
+bool prepareMotorOperation(uint32_t runId, MotorMask required);
+void setMotorOperationContext(uint32_t runId, const char* phase);
+const char* motorFailureMessage(const char* phase);
+void stopAllMotors();
+bool motorOutputsDisabled();
+bool motorsAreMoving();
+bool enableMotorOutput(bool sample);
 // Fresh status check at replay completion; false also covers unavailable UART feedback.
 bool verifyTitrationDriver();
 

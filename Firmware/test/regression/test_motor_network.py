@@ -30,6 +30,14 @@ void digitalWrite(int,int){}
 void delay(int){}
 int rpmToHz(float v){return (int)v;}
 struct SerialMock{void println(const char*){}} Serial;
+bool (*abortCb)()=nullptr;void stopAllMotors(){}
+enum class MotorFaultCode{InvalidRequest,Uninitialized};
+enum class MotorId{Sample,Titration};
+struct Context{MotorId motor;}moveContext;
+void resetMoveEvidence(){}
+bool failMotor(Stepper*,MotorFaultCode){motorFault=true;return false;}
+bool enableMotorOutput(bool){return true;}
+const char* motorFailureMessage(const char*){return "failed";}
 bool checkDriver(Stepper*,bool){return true;}
 bool executeMove(Stepper*,int,int){ assert(mqttManager.motorMode); return moveOk; }
 ''' + body + r'''

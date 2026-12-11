@@ -387,11 +387,22 @@
     if (d.rssi !== undefined) setText('rssi', d.rssi || '--');
     if (d.uptime !== undefined) setText('uptime', fmtUptime(d.uptime || 0));
 
+    if (d.temperature_state !== undefined) {
+      var source = d.temp_sensor ? 'Temperature sensor: ' + d.temperature_state :
+        'Temperature unavailable — using ' + d.temperature_fallback_c + '°C configured fallback';
+      setText('recovery-status', source + (d.temperature_age_s >= 0 ? ' · Last good reading ' + d.temperature_age_s + ' s ago' : '') +
+        (d.recovery_active ? ' · Checking pump recovery' : ''));
+    }
+    if (d.last_fault !== undefined) {
+      var faultEl = document.getElementById('fault-status');
+      if (faultEl) { faultEl.hidden = !d.last_fault; faultEl.textContent =
+        (d.motor_fault || d.measurement_failed ? 'Active problem: ' : 'Last error: ') + d.last_fault; }
+    }
     // Last crash info (persistent until clean boot)
     if (d.lastCrash !== undefined) {
       var crashEl = document.getElementById('last-crash');
       if (crashEl) {
-        if (d.lastCrash) { crashEl.textContent = 'Last crash: ' + d.lastCrash; crashEl.style.display = 'block'; }
+        if (d.lastCrash) { crashEl.textContent = 'Previous reset context: ' + d.lastCrash; crashEl.style.display = 'block'; }
         else { crashEl.style.display = 'none'; }
       }
     }
@@ -404,6 +415,8 @@
 
     // Config values
     if (d.config) {
+      setInput('cfg-sample_driver_mode', d.config.sample_driver_mode);
+      setInput('cfg-titrate_driver_mode', d.config.titrate_driver_mode);
       setInput('cfg-device_name', d.config.device_name);
       setInput('cfg-correction_factor', d.config.correction_factor);
       setInput('cfg-hcl_molarity', d.config.hcl_molarity);
@@ -1730,7 +1743,7 @@
 
       // Temperature
       if (d.temperature && !d.temperature.skipped) {
-        var tErr = d.temperature.crc_errors || d.temperature.power_on_reset;
+        var tErr = d.temperature.read_errors || d.temperature.crc_errors || d.temperature.power_on_reset || !Number.isFinite(d.temperature.mean_c) || (Array.isArray(d.temperature.readings) && d.temperature.readings.length < 2);
         rows.push('<tr><td>Temperature</td><td>' + (tErr ? fail('sensor error') : ok() + ' (' + d.temperature.mean_c.toFixed(1) + '&deg;C)') + '</td></tr>');
       } else {
         rows.push('<tr><td>Temperature</td><td>' + skip() + '</td></tr>');

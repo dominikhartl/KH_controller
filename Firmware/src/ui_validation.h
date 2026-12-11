@@ -19,7 +19,7 @@ inline bool validUIConfigNumber(const char* key, double value) {
     {"fill_brst_n",0,30,true},{"fill_pls_n",0,20,true},{"fast_step_ul",50,2000,true},
     {"meas_temp_c",0,40,false},{"buf_ph4",3,5,false},{"buf_ph7",6,8,false},{"buf_ph10",9,11,false},
     {"slope_hours",24,168,true},{"ph_sensor",0,3,true},{"use_ads1115",0,1,true},
-    {"sample_spreadcycle",0,1,true},{"titrate_spreadcycle",0,1,true},{"mqtt_port",1,65535,true}
+    {"sample_driver_mode",0,2,true},{"titrate_driver_mode",0,2,true},{"sample_spreadcycle",0,1,true},{"titrate_spreadcycle",0,1,true},{"mqtt_port",1,65535,true}
   };
   for (const auto& r : ranges) if (std::strcmp(key,r.key)==0)
     return value>=r.lo && value<=r.hi && (!r.integer || std::floor(value)==value);

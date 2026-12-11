@@ -11,7 +11,7 @@ static const int mqtt_port = 1883;
 // Default device name (used as MQTT topic prefix / hostname)
 // Runtime name is stored in NVS and loaded into global `deviceName` at boot
 static const char DEFAULT_DEVICE_NAME[] = "KHpro";
-static const char FW_VERSION[] = "0.6.4";
+static const char FW_VERSION[] = "0.7.2";
 // Build timestamp — the only reliable way to tell WHICH build is deployed
 // (FW_VERSION is rarely bumped). Shown in /api/diagnostics and the boot message.
 static const char FW_BUILD[] = __DATE__ " " __TIME__;

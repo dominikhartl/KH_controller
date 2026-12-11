@@ -1,5 +1,6 @@
 #include "ha_discovery.h"
 #include "ha_input.h"
+#include "monitoring_payload.h"
 #include "config_store.h"
 #include "scheduler.h"
 #include "wifi_manager.h"
@@ -31,6 +32,7 @@ char topicCfgIntervalHours[60];
 char topicCfgAnchorTime[60];
 char topicCfgMeasTemp[60];
 char topicDiagnostics[60];
+static char topicRecovery[60];
 char topicMeasuring[60];
 char topicNextMeas[60];
 
@@ -84,6 +86,7 @@ static void initTopics() {
   snprintf(topicCfgMeasTemp, sizeof(topicCfgMeasTemp), "%s/config/meas_temp", deviceName);
   snprintf(topicCfgMeasTempSet, sizeof(topicCfgMeasTempSet), "%s/config/meas_temp/set", deviceName);
   snprintf(topicDiagnostics, sizeof(topicDiagnostics), "%s/diagnostics", deviceName);
+  snprintf(topicRecovery,sizeof(topicRecovery),"%s/health",deviceName);
   snprintf(topicMeasuring, sizeof(topicMeasuring), "%s/measuring", deviceName);
   snprintf(topicNextMeas, sizeof(topicNextMeas), "%s/next_measurement", deviceName);
 
@@ -289,10 +292,10 @@ void publishAllDiscovery() {
   publishSensorDiscovery("khv3_cal_age", "Calibration Age", topicDiagnostics, "d", nullptr,
                           "{{ value_json.cal_age }}", "diagnostic");
   // Sample/Titration Pump Cal Age sensors removed — user preference
-  publishSensorDiscovery("khv3_water_temp", "Water Temperature", topicDiagnostics, "°C", "temperature",
+  publishSensorDiscovery("khv3_water_temp", "Water Temperature", topicRecovery, "°C", "temperature",
                           "{{ value_json.water_temp }}", nullptr);
 
-  publishSensorDiscovery("khv3_temperature_source", "Temperature source", topicDiagnostics,
+  publishSensorDiscovery("khv3_temperature_source", "Temperature source", topicRecovery,
                           nullptr, nullptr, "{{ value_json.temperature_source }}", "diagnostic", nullptr);
   // Probe health text sensor (no unit, no state_class)
   {
@@ -328,6 +331,23 @@ void publishAllDiscovery() {
     snprintf(dt, sizeof(dt), "homeassistant/sensor/%s/error/config", deviceIdLower);
     publishDiscoveryPayload(dt, doc);
   }
+  // Retained monitoring state is separate from the historical Last Error text.
+  const char* ids[]={"problem","motor_fault","measurement_failed","temperature_fallback","storage_fault","recovering","unmonitored_driver"};
+  const char* names[]={"Controller Problem","Motor Fault","Measurement Failed","Temperature Fallback","Diagnostic Storage Fault","Recovery Active","Unmonitored Driver"};
+  for(unsigned i=0;i<7;++i){
+    JsonDocument doc;char uid[64],valueTemplate[96];
+    beginDiscoveryPayload(doc,ids[i],names[i],uid,sizeof(uid));
+    doc["stat_t"]=topicRecovery;doc["ent_cat"]="diagnostic";
+    if(i!=5 && i!=6)doc["dev_cla"]="problem";
+    snprintf(valueTemplate,sizeof(valueTemplate),"{{ 'ON' if value_json.%s else 'OFF' }}",ids[i]);
+    doc["val_tpl"]=valueTemplate;doc["pl_on"]="ON";doc["pl_off"]="OFF";
+    finishDiscoveryPayload(doc,"binary_sensor",ids[i]);
+  }
+  publishSensorDiscovery("motor_fault_reason","Motor Fault Reason",topicRecovery,nullptr,nullptr,"{{ value_json.motor_fault_reason }}","diagnostic",nullptr);
+  publishSensorDiscovery("temperature_recovery","Temperature Recovery",topicRecovery,nullptr,nullptr,"{{ value_json.temperature_state }}","diagnostic",nullptr);
+  publishSensorDiscovery("error_sequence","Error Sequence",topicRecovery,nullptr,nullptr,"{{ value_json.error_sequence }}","diagnostic",nullptr);
+  publishSensorDiscovery("last_error_time","Last Error Unix Time",topicRecovery,nullptr,nullptr,"{{ value_json.last_error_timestamp }}","diagnostic",nullptr);
+
   // Binary sensor - connectivity
   {
     char uid[64];
@@ -562,3 +582,29 @@ void handleConfigSet(const char* topic, const char* payload) {
   broadcastState();
 }
 
+
+// Called from loopTask and its cooperative yields; never from AsyncTCP.
+// Failed/offline publication is retried and reconnect/birth forces a complete snapshot.
+void publishRecoveryMonitoring(bool force) {
+  static bool connected=false,pending=false;
+  static uint32_t lastTry=0,lastSent=0;
+  static char previous[1450]={};
+  bool online=mqttManager.isConnected();
+  if(!online){connected=false;return;}
+  if(!topicRecovery[0])return;
+  force=force||!connected;connected=true;
+  pending=pending||force;
+  uint32_t now=millis();if(!force&&(uint32_t)(now-lastTry)<1000)return;lastTry=now;
+  JsonDocument doc;auto s=copyRecoveryStatus();auto t=copyTemperatureStatus();
+  static float fallback=23;static bool legacy=false;
+  if(!motorsAreMoving()){fallback=configStore.getMeasTempC();legacy=configStore.getDriverMode(true)==2||configStore.getDriverMode(false)==2;}
+  fillRecoveryPayload(doc.to<JsonObject>(),s,t,fallback,legacy);
+  char payload[1450];if(measureJson(doc)>=sizeof(payload))return;
+  serializeJson(doc,payload,sizeof(payload));
+  if(!pending&&!force&&!strcmp(payload,previous)&&(uint32_t)(now-lastSent)<30000)return;
+  char errorTopic[60];snprintf(errorTopic,sizeof(errorTopic),"%s/error",deviceName);
+  pending=true;
+  bool stateOk=mqttManager.publish(topicRecovery,payload,true);
+  bool errorOk=mqttManager.publish(errorTopic,s.lastError[0]?s.lastError:"None",true);
+  if(stateOk&&errorOk){pending=false;snprintf(previous,sizeof(previous),"%s",payload);lastSent=now;}
+}

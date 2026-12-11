@@ -478,3 +478,6 @@ void ConfigStore::addSlopeEntry(uint32_t timestamp, float slope, float asymmetry
   }
   prefs.putBytes("sl_data", entries, count * sizeof(SlopeEntry));
 }
+
+uint8_t ConfigStore::getDriverMode(bool sample) { return prefs.getUChar(sample?"s_drv_mode":"t_drv_mode",0); }
+void ConfigStore::setDriverMode(bool sample,uint8_t mode) { if(mode<=2)prefs.putUChar(sample?"s_drv_mode":"t_drv_mode",mode); }

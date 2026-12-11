@@ -1,3 +1,5 @@
+extern bool isAbortRequested();
+extern void serviceRecoveryWait();
 #include "hw_diagnostics.h"
 #include <Arduino.h>
 #include <Wire.h>
@@ -258,6 +260,8 @@ static void testI2CBus() {
   float convSum = 0;
   for (int i = 0; i < i2cConvTotal; i++) {
     unsigned long t0 = millis();
+    if(isAbortRequested() || hasMotorFault()){stopAllMotors();return;}
+    serviceRecoveryWait();
     int16_t raw = readADS1115RawDiag(0x04, 0x01);  // AIN0/GND, 16 SPS
     unsigned long elapsed = millis() - t0;
     convTimes[i] = (float)elapsed;
@@ -303,7 +307,9 @@ static void testADCNoisePH() {
 
     int valid = 0;
     for (int i = 0; i < RAPID_SAMPLES; i++) {
-      int16_t raw = readADS1115RawDiag(0x04, 0x01);  // AIN0/GND, 16 SPS
+      if(isAbortRequested() || hasMotorFault()){stopAllMotors();return;}
+    serviceRecoveryWait();
+    int16_t raw = readADS1115RawDiag(0x04, 0x01);  // AIN0/GND, 16 SPS
       if (raw != INT16_MIN) {
         rapidRawSamples[valid++] = raw;
       }
@@ -472,18 +478,21 @@ static void testMotorNoiseComparison() {
 
   int valid = 0;
   for (int i = 0; i < N; i++) {
+    if(isAbortRequested() || hasMotorFault()){stopAllMotors();return;}
+    serviceRecoveryWait();
     int16_t raw = readADS1115RawDiag(0x04, 0x01);  // AIN0/GND, 16 SPS
     if (raw != INT16_MIN) samples[valid++] = raw;
   }
   computeNoiseStatsI16(samples, valid, ADS_MV_PER_BIT, &motorOffNoise);
 
   // Motors ON (EN LOW = enabled, but no stepping)
-  digitalWrite(EN_PIN1, LOW);
-  digitalWrite(EN_PIN2, LOW);
+  if(!enableMotorOutput(true) || !enableMotorOutput(false)){stopAllMotors();motorNoiseSkipped=true;return;}
   delay(100);  // let charge pumps stabilize
 
   valid = 0;
   for (int i = 0; i < N; i++) {
+    if(isAbortRequested() || hasMotorFault()){stopAllMotors();return;}
+    serviceRecoveryWait();
     int16_t raw = readADS1115RawDiag(0x04, 0x01);
     if (raw != INT16_MIN) samples[valid++] = raw;
   }
@@ -507,7 +516,12 @@ static void testTemperature() {
   tempReadingCount = 0;
 
   for (int i = 0; i < 5; i++) {
-    float t = getWaterTemperatureC();
+    float t=NAN;
+    auto prior=copyTemperatureStatus().sequence;
+    uint32_t started=millis();
+    do { serviceRecoveryWait();delay(10); }
+    while(copyTemperatureStatus().sequence==prior && millis()-started<12000 && !isAbortRequested());
+    if(copyTemperatureStatus().sequence!=prior)t=getWaterTemperatureC();
     if (!isfinite(t)) {
       tempCrcError = true;  // Read failure; exact bus/CRC/POR cause is unavailable.
       continue;

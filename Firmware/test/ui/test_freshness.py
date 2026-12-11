@@ -9,7 +9,7 @@ prefix='''#include <cstdint>
 std::time_t clockNow=1700000000;
 std::time_t fakeTime(std::time_t*) {return clockNow;}
 #define time fakeTime
-struct Store {float getLastKH(){return 8;} float getLastStartPH(){return 8.4;} float getHClVolume(){return 500;}} configStore;
+struct Store {float getLastKH(){return 8;} float getLastStartPH(){return 8.4;} float getHClVolume(){return 500;} float getMeasTempC(){return 23;}} configStore;
 int getRecentKHValuesWithTime(uint32_t* ts,float* value,int){ts[0]=1699990000;value[0]=8;return 1;}
 '''
 test='''int main(){initBroadcastCache();assert(acceptedKHTs==1699990000);assert(samplePHTs==0);

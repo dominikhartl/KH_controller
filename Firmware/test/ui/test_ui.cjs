@@ -6,7 +6,7 @@ const fs=require('fs'),path=require('path'),assert=require('node:assert/strict')
  const browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
  const page=await browser.newPage({reducedMotion:'reduce'}); const errors=[];
  page.on('pageerror',e=>errors.push(e.message));
- await page.route('http://kh.test/**',route=>{const name=new URL(route.request().url()).pathname.slice(1)||'index.html';if(name==='api/hwdiag'){route.fulfill({json:{system:{free_heap:180000},i2c:{config_readback_ok:true,conversions_ok:100,conversions_total:100},adc_noise:{ph_channel:{stddev_mv:1.4},noise_ph:{valid:true,stddev_ph:.02,ptp_ph:.06,impact:'Low',est_kh_pct:.4},baseline:{skipped:false},noise_ratio:1.2},internal_adc:{n_samples:100,stddev_mv:2.1},temperature:{mean_c:25.1},tmc_drivers:{sample:{ioin_ok:true},titrate:{ioin_ok:true}},gpio:{pump:{ok:true}},probe:{calibrated:true,health:'Good'}}});return;}const file=path.join(__dirname,'../../data/www',name);route.fulfill({path:file});});
+ await page.route('http://kh.test/**',route=>{const name=new URL(route.request().url()).pathname.slice(1)||'index.html';if(name==='api/hwdiag'){route.fulfill({json:{system:{free_heap:180000},i2c:{config_readback_ok:true,conversions_ok:100,conversions_total:100},adc_noise:{ph_channel:{stddev_mv:1.4},noise_ph:{valid:true,stddev_ph:.02,ptp_ph:.06,impact:'Low',est_kh_pct:.4},baseline:{skipped:false},noise_ratio:1.2},internal_adc:{n_samples:100,stddev_mv:2.1},temperature:{mean_c:25.1},tmc_drivers:{sample:{ioin_ok:true},titrate:{ioin_ok:true}},gpio:{pump:{ok:true}},probe:{calibrated:true,health:'Good'}}});return;}const file=path.join(process.env.KH_TEST_ASSETS||path.join(__dirname,'../../data/www'),name);route.fulfill({path:file});});
  await page.addInitScript(()=>{
    window.sent=[];window.sockets=[];
    window.WebSocket=class {constructor(){this.readyState=0;sockets.push(this);}send(s){sent.push(JSON.parse(s));}close(){this.readyState=3;this.onclose?.();}};
@@ -18,6 +18,13 @@ const fs=require('fs'),path=require('path'),assert=require('node:assert/strict')
  assert.match(await page.locator('#cfg-drop_ul').locator('..').textContent(), /\(ul\)/);
  assert.equal(await page.locator('#cfg-drop_ul').locator('..').evaluate(el=>getComputedStyle(el).textTransform),'none','volume units must retain case');
  await page.evaluate(()=>{openSocket();deliver({type:'state',busy:false,measuring:false,config:{ezo_active:false}});});
+ await page.evaluate(()=>deliver({type:'state',temp_sensor:false,water_temp:null,temperature_state:'backoff',temperature_fallback_c:23,temperature_age_s:90,motor_fault:true,measurement_failed:true,last_fault:'Titration: UART unavailable',recovery_active:false,config:{sample_driver_mode:1,titrate_driver_mode:1}}));
+ assert.match(await page.locator('#recovery-status').textContent({timeout:1000}),/Temperature unavailable — using 23°C configured fallback/);
+ assert.match(await page.locator('#fault-status').textContent(),/Active problem: Titration: UART unavailable/);
+ assert.equal(await page.locator('#cfg-sample_driver_mode').inputValue(),'1');
+ await page.evaluate(()=>deliver({type:'state',temp_sensor:true,water_temp:24,temperature_state:'healthy',temperature_age_s:0,motor_fault:false,measurement_failed:false,last_fault:'Titration: UART unavailable'}));
+ assert.match(await page.locator('#fault-status').textContent(),/Last error: Titration: UART unavailable/);
+ assert.match(await page.locator('#recovery-status').textContent(),/Temperature sensor: healthy/);
  await page.evaluate(()=>deliver({type:'state',khSlope:0.1,khIntercept:8.8,khSlopeT0:1790856000,probe:{ezo:false,health:'Good',acidEff:99.4,alkEff:96,asymmetry:3.46,calAge:0,noise:0.8,mV:1327.8,v4:2051.9,v7:1525.5,v10:1015}}));
  assert.match(await page.locator('#probe-health').textContent(),/Good/,'initial state before history must render probe health');
  assert.match(await page.locator('#probe-acid-eff').textContent(),/99.4/);
@@ -167,6 +174,10 @@ const fs=require('fs'),path=require('path'),assert=require('node:assert/strict')
  await page.locator('#hw-diag-summary table').waitFor();
  assert.match(await page.locator('#precision-result').textContent(),/8.78/);
  assert.match(await page.locator('#hw-diag-summary').textContent(),/Board Noise/);
+ await page.route('http://kh.test/api/hwdiag',route=>route.fulfill({json:{system:{free_heap:180000},temperature:{mean_c:null,readings:[],read_errors:5}}}));
+ await page.evaluate(()=>deliver({type:'hwDiagDone'}));
+ await page.waitForFunction(()=>document.getElementById('hw-diag-summary').textContent.includes('sensor error'));
+ assert.match(await page.locator('#hw-diag-summary').textContent(),/Temperature.*sensor error/);
  if(process.env.SCREENSHOT_DIR) await page.screenshot({path:path.join(process.env.SCREENSHOT_DIR,'kh-system.png'),fullPage:true});
  await page.addStyleTag({content:':root{--t-xs:22px;--t-sm:26px;--t-md:30px;--t-lg:34px;--t-xl:44px;--t-display:68px;--t-hero:96px}'});
  for(const tab of ['overview','history','setup','system']) {await page.locator('.page-tab[data-page="'+tab+'"]').click();assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'200% text fits '+tab);}

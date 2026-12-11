@@ -73,6 +73,44 @@ struct WifiType {
 
 
 class WebInterfaceTests(unittest.TestCase):
+    def test_recovery_tail_preserves_separator_with_arduino_string_writer(self):
+        src = SOURCE.read_text()
+        body = src.split('case 12: { // Append a coherent recovery snapshot, streamed across bounded chunks.', 1)[1].split('          default:', 1)[0]
+        code = r'''
+#include <ArduinoJson.h>
+#include <cassert>
+#include <cstring>
+#include <cmath>
+#include <string>
+#include <algorithm>
+#include <memory>
+using std::isfinite;
+struct String : std::string {
+ using std::string::string;using std::string::operator=;
+ String(const std::string& value):std::string(value){}
+};
+// ArduinoJson's Arduino String writer replaces existing text (unlike std::string).
+size_t serializeJson(const JsonDocument& d,String& out){std::string text;auto n=ArduinoJson::serializeJson(d,text);out=text;return n;}
+void addRecoveryJson(JsonObject d){d["motor_fault"]=false;d["last_error"]="prior fault";}
+struct Temperature {bool valid=false;float value=NAN;int state=0;uint32_t sequence=0,ageMs=0,failures=3,recoveries=0;};
+Temperature copyTemperatureStatus(){return {};}
+const char* temperatureStateName(int){return "backoff";}
+struct Result{float measurementTemp=NAN;bool temperatureFromSensor=false;};
+struct Cursor{String event;size_t eventOffset=0;bool available=false;Result result;};
+auto cursor=std::make_shared<Cursor>();int ds=12;
+size_t fill(char* b,size_t maxLen){switch(ds){case 12:{
+''' + body + r'''
+default:return 0;}}
+int main(){for(size_t chunk : {1,7,128,4096}){
+ cursor=std::make_shared<Cursor>();ds=12;std::string text="{\"event_log\":[{\"message\":\"prior\"}";char b[4096];
+ for(int i=0;i<4096;i++){size_t n=fill(b,chunk);if(!n)break;assert(n<=chunk);text.append(b,n);}
+ JsonDocument doc;assert(!deserializeJson(doc,text));assert(doc["event_log"].size()==1);
+ assert(doc["recovery"]["last_error"]=="prior fault");assert(doc["recovery"]["temperature"]["state"]=="backoff");
+ assert(doc["recovery"]["measurement_temperature_source"]=="unavailable");
+}}
+'''
+        compile_run(code)
+
     def test_setup_accepts_every_two_chunk_split_and_rejects_oversize(self):
         src = SOURCE.read_text()
         body = src.split('[](AsyncWebServerRequest* request, uint8_t* data, size_t len, size_t index, size_t total) {', 1)[1].split('\n    }\n  );', 1)[0]

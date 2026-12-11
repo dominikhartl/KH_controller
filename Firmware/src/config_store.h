@@ -198,6 +198,10 @@ public:
   int getSlopeHistory(SlopeEntry* entries, int maxEntries);
   void addSlopeEntry(uint32_t timestamp, float slope, float asymmetry);
 
+  // 0=auto (fail closed), 1=required UART, 2=explicit legacy.
+  uint8_t getDriverMode(bool sample);
+  void setDriverMode(bool sample, uint8_t mode);
+
 private:
   Preferences prefs;
   void migrateFromEEPROM();

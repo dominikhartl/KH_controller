@@ -5,10 +5,11 @@
 
 bool initTMCDrivers();
 bool isTMCDetected();
+bool isMotorUARTRequired(bool sample);
+void refreshMotorDriverModes();
+bool reconfigureMotorDriver(bool sample);
 // False means unavailable/failed UART read; zero status alone is not proof of health.
 bool readMotorDriverStatus(bool sample, uint32_t& status);
-void setSampleSpreadCycle(bool enable);
-void setTitrateSpreadCycle(bool enable);
 
 // Diagnostic register accessors (read-only, for hardware diagnostics)
 uint32_t getSampleDrvStatus();
