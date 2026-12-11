@@ -42,7 +42,7 @@ struct Mqtt { int published=0; template<class... T> void publish(T...){++publish
 struct SerialType { template<class... T> void printf(T...){} } Serial;
 const char *MQkhValue="",*MQstartpH="",*MQconfidence="",*MQgranR2="",*MQkhSmooth="",*MQkhSlope="";
 float lastConfidence=0; int g_titrProgramLen=0; bool g_titrProgramTrunc=false; void* g_titrProgram=nullptr;
-void acceptKHObservation(const KHResult& r){configStore.setLastKH(r.khValue);} void updateCachedKH(float){} void updateCachedLastStartPH(float){}
+bool acceptKHObservation(const KHResult& r){configStore.setLastKH(r.khValue);return true;} void updateCachedKH(float){} void updateCachedLastStartPH(float){}
 template<class... T> void appendHistory(T...){} template<class... T> void appendGranHistory(T...){}
 void saveTitrationProgram(void*,int){} float getAcidEfficiency(){return 1;}
 float computeKHSlope(){return NAN;} void computePredictionCurve(){} void broadcastState(){}
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix='kh-publish-test-') as directory:
     assert result.returncode==0, result.stderr
     print(result.stdout.strip())
     # Mutations confirm both the old band restriction and missing raw-run guard are detected.
-    mutants=[production.replace('  acceptKHObservation(r);', '  if (r.granSlopeRatio < .75f) return;\n  acceptKHObservation(r);'),
+    mutants=[production.replace('  if(!acceptKHObservation(r))return;', '  if (r.granSlopeRatio < .75f) return;\n  if(!acceptKHObservation(r))return;'),
              production.replace('r.rawRun || ', '')]
     for mutant in mutants:
         assert mutant != production

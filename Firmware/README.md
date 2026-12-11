@@ -388,7 +388,9 @@ append and raises the storage fault in the UI and HA. Export and archive evidenc
 before reclaiming space. KH/pH/Gran keep the existing ten-day retention and
 precision the existing ninety-day retention, avoiding rewrites when no rows expire.
 The storage fault is sticky until reboot so a later successful write cannot hide
-lost evidence. A failed NVS save is reported as failed, not acknowledged as saved.
+lost evidence. A failed NVS save is reported as failed, not acknowledged as saved. An accepted
+observation is published only after its complete record is durably saved; a failed
+save leaves the previous accepted value and timestamps intact.
 
 Filesystem upload now requires firmware supporting the schema-2 backup endpoints.
 Update firmware first without uploading the filesystem when migrating an older
@@ -397,7 +399,7 @@ device. Set `KH_BACKUP_PASSWORD` to the OTA password and, if needed,
 files (including authoritative absence), downloads exact lengths, and holds both
 operation and fault-file leases through the upload. The lease is renewed before
 upload, expires after ten minutes without renewal, and is released on process
-exit/reboot. An expired or missing lease cancels upload. Allow no more than ten
+exit/reboot. Active OTA transfers pin exclusion until they return. An expired or missing lease cancels upload. Allow no more than ten
 minutes between the upload precheck and completion.
 
 For matching UI/firmware assets, use a single backed-up filesystem image after the

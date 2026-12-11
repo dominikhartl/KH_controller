@@ -6,6 +6,7 @@ extern bool isAbortRequested();
 #include "motors.h"
 #include "config_store.h"
 #include "owner_queue.h"
+#include "backup_lease.h"
 #include "evidence_policy.h"
 #include "wifi_manager.h"
 #include "mqtt_manager.h"
@@ -207,13 +208,17 @@ void storeLastKHResult(const KHResult& r) {
   observations.recordAttempt(observationFrom(r));
   if (!configStore.saveObservation(observations.latest,false)) {markEvidenceStorageFault();publishError("Latest attempt could not be persisted");}
 }
-void acceptKHObservation(const KHResult& r) {
-  Observation o=observationFrom(r);
-  if (!observations.accept(o)) return;
-  if (!configStore.saveObservation(o,true)) {markEvidenceStorageFault();publishError("Accepted observation could not be persisted");}
+bool acceptKHObservation(const KHResult& r) {
+  const Observation o=observationFrom(r);
+  if(!o.valid())return false;
+  if(!configStore.saveObservation(o,true)) {
+    markEvidenceStorageFault();publishError("Accepted observation could not be persisted; previous control value retained");return false;
+  }
+  observations.accept(o);
   updateCachedKH(o.kh,o.completedTimestamp);
   updateCachedLastStartPH(o.samplePH);
   recordSamplePHTimestamp(o.sampleTimestamp);
+  return true;
 }
 
 // Analysis data points (pH < 5.0 subset used for Gran/interpolation)
@@ -354,13 +359,31 @@ static void sendGranData(AsyncWebSocketClient* client) {
 }
 
 // Backup holds both operation and fault-journal leases through filesystem upload.
-static std::atomic<uint32_t> backupToken{0},backupStarted{0};
-bool isBackupLeaseActive(){return backupToken.load()!=0;}
+struct BackupMutex {
+  portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
+  void lock(){portENTER_CRITICAL(&mux);}
+  void unlock(){portEXIT_CRITICAL(&mux);}
+};
+static BackupLease<BackupMutex> backupLease;
+static std::atomic<bool> filesystemAvailable{false};
+void setFilesystemAvailable(bool ready){filesystemAvailable.store(ready);}
+bool isFilesystemAvailable(){return filesystemAvailable.load();}
+bool isBackupLeaseActive(){return backupLease.active();}
+static void releaseBackupLocks(){unlockFaultFiles();endConfigMutation();}
+bool tryPinBackupLease(){return backupLease.pin([]{return millis();});}
+void unpinBackupLease(){backupLease.unpin([]{return millis();},releaseBackupLocks);}
 static bool uploadAuthenticated(AsyncWebServerRequest* request);
-static void serviceBackupLease() {
-  if(backupToken.load() && (uint32_t)(millis()-backupStarted.load())>=600000UL) {
-    if(backupToken.exchange(0)){unlockFaultFiles();endConfigMutation();}
+static void serviceBackupLease(){backupLease.expire([]{return millis();},releaseBackupLocks);}
+static bool fillBackupManifest(JsonDocument& doc) {
+  if(!isFilesystemAvailable() || !LittleFS.totalBytes())return false;
+  auto files=doc["files"].to<JsonArray>();
+  const char* paths[]={"/history/kh.csv","/history/ph.csv","/history/gran.csv","/history/precision.csv","/history/last_titration.prog","/history/attempts.csv","/history/attempt_sources.csv","/diagnostics/faults-a.bin","/diagnostics/faults-b.bin"};
+  for(auto path:paths){
+    if(!LittleFS.exists(path))continue;
+    File f=LittleFS.open(path,"r");if(!f)return false;
+    auto entry=files.add<JsonObject>();entry["path"]=path;entry["size"]=f.size();f.close();
   }
+  return !doc.overflowed();
 }
 struct WebMessage { uint32_t clientId; uint16_t length; char bytes[768]; };
 static OwnerQueue<WebMessage,8> webMessages;
@@ -1957,6 +1980,7 @@ static int diagFloat(char* buf, size_t len, float val, int dec) {
 
 void setupWebServer() {
   const bool filesystemReady=LittleFS.begin(false);
+  setFilesystemAvailable(filesystemReady);
   if (!filesystemReady) Serial.println("LittleFS mount failed; automatic formatting disabled to preserve history");
 
   // Serve static files from LittleFS
@@ -1984,29 +2008,27 @@ void setupWebServer() {
 
   server.on("/api/backup/begin",HTTP_POST,[](AsyncWebServerRequest* request){
     if(!uploadAuthenticated(request)){request->requestAuthentication();return;}
-    if(!isFaultStoreReady()){request->send(503);return;}
+    if(!isFilesystemAvailable() || !isFaultStoreReady()){request->send(503);return;}
     if(!tryBeginConfigMutation()){request->send(409);return;}
     if(!tryLockFaultFiles()){endConfigMutation();request->send(409);return;}
     uint32_t token=esp_random();if(!token)token=1;
-    backupStarted.store(millis());backupToken.store(token);
+    if(!backupLease.begin(token,[]{return millis();})){releaseBackupLocks();request->send(409);return;}
     JsonDocument doc;doc["schema"]=2;doc["token"]=token;doc["leaseSeconds"]=600;
-    auto files=doc["files"].to<JsonArray>();
-    const char* paths[]={"/history/kh.csv","/history/ph.csv","/history/gran.csv","/history/precision.csv","/history/last_titration.prog","/history/attempts.csv","/history/attempt_sources.csv","/diagnostics/faults-a.bin","/diagnostics/faults-b.bin"};
-    for(auto path:paths){File f=LittleFS.open(path,"r");if(f){auto entry=files.add<JsonObject>();entry["path"]=path;entry["size"]=f.size();f.close();}}
+    if(!fillBackupManifest(doc)){backupLease.end(token,releaseBackupLocks);request->send(503,"application/json","{\"error\":\"Retained files unavailable; backup cancelled\"}");return;}
     AsyncResponseStream* response=request->beginResponseStream("application/json");serializeJson(doc,*response);request->send(response);
   });
   server.on("/api/backup/renew",HTTP_POST,[](AsyncWebServerRequest* request){
     if(!uploadAuthenticated(request)){request->requestAuthentication();return;}
     serviceBackupLease();
     const uint32_t token=request->hasHeader("X-Backup-Token")?strtoul(request->header("X-Backup-Token").c_str(),nullptr,10):0;
-    if(!token || backupToken.load()!=token){request->send(409);return;}
-    backupStarted.store(millis());request->send(200,"application/json","{\"ok\":true}");
+    if(!backupLease.renew(token,[]{return millis();})){request->send(409);return;}
+    request->send(200,"application/json","{\"ok\":true}");
   });
   server.on("/api/backup/end",HTTP_POST,[](AsyncWebServerRequest* request){
     if(!uploadAuthenticated(request)){request->requestAuthentication();return;}
     const uint32_t token=request->hasHeader("X-Backup-Token")?strtoul(request->header("X-Backup-Token").c_str(),nullptr,10):0;
-    if(!token || backupToken.load()!=token){request->send(409);return;}
-    if(backupToken.exchange(0)){unlockFaultFiles();endConfigMutation();}request->send(200);
+    if(!backupLease.end(token,releaseBackupLocks)){request->send(409);return;}
+    request->send(200);
   });
 
   // WebSocket handler

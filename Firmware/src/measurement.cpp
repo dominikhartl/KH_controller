@@ -581,7 +581,7 @@ void updateCalibrationBuffers() {
   auto normalize = [&](int buffer) {
     const float t=configStore.getCalibrationPointTemperature(buffer, isExternalADCActive());
     // Convert each buffer's pH to the common reference-temperature electrode response.
-    return 7.0f + (bufferPHAtTemp(buffer,t)-7.0f)*(273.15f+reference)/(273.15f+t);
+    return 7.0f + (bufferPHAtTemp(buffer,t)-7.0f)*(273.15f+t)/(273.15f+reference);
   };
   calBuf4=normalize(4); calBuf7=normalize(7); calBuf10=normalize(10);
 }

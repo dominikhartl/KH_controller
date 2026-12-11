@@ -67,7 +67,7 @@ void safeTextAll(const char* msg, size_t len);
 void safeTextAll(const char* msg);
 void initBroadcastCache();           // Populate RAM caches from NVS (call once in setup)
 void updateCachedKH(float kh, uint32_t completedAt);
-void acceptKHObservation(const KHResult& r);
+bool acceptKHObservation(const KHResult& r);
 Observation getAcceptedObservation();
 void recordChamberPHTimestamp();
 void updateCachedLastStartPH(float sph);
@@ -121,3 +121,9 @@ class ConfigMutationGuard {
 bool appendEvidenceLine(const char* path,const char* line);
 
 bool isBackupLeaseActive();
+
+void setFilesystemAvailable(bool ready);
+bool isFilesystemAvailable();
+
+bool tryPinBackupLease();
+void unpinBackupLease();

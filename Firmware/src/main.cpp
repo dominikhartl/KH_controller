@@ -78,13 +78,17 @@ bool tryBeginConfigMutation() { return operationControl.tryBegin(); }
 void endConfigMutation() { operationControl.finish(); }
 struct OperationLeaseEnd { ~OperationLeaseEnd() { operationControl.finish(); } };
 static bool rawMeasurementActive = false;
+static bool filesystemOTAInProgress = false;
 static std::atomic<float> currentMeasurementTemperatureC{NAN};
 float getCurrentMeasurementTemperatureC() { return currentMeasurementTemperatureC.load(); }
 // ArduinoOTA.handle() may synchronously receive a whole image. Hold the same
 // lease as HTTP uploads so commands/config cannot start while flash is written.
 static void serviceOTA() {
 #ifdef KH_OTA_PASSWORD
-  if(isBackupLeaseActive()){ArduinoOTA.handle();return;} // Authenticated upload under the existing backup lease.
+  if(tryPinBackupLease()){
+    struct Unpin{~Unpin(){unpinBackupLease();}} unpin;
+    ArduinoOTA.handle();return; // Preserve exclusion even if backup expires during upload.
+  }
   if (operationControl.tryBegin()) {
     OperationLeaseEnd release;
     ArduinoOTA.handle();
@@ -199,8 +203,8 @@ void measureKHWithValidation();
 // Publish a finalized KH result to MQTT, config store, and history
 static void publishKHResult(const KHResult& r, uint32_t completedAt = 0) {
   if (r.rawRun || r.suspect || r.hardwareFault || !isfinite(r.khValue)) return;
+  if(!acceptKHObservation(r))return;
   markMeasurementHealthy();
-  acceptKHObservation(r);
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.khValue);
     mqttManager.publish(MQkhValue, mqBuf, true); }
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.startPH);
@@ -2371,7 +2375,7 @@ void setup() {
   ArduinoOTA.setPassword(KH_OTA_PASSWORD);
 #endif
   ArduinoOTA.onStart([]() {
-    if(ArduinoOTA.getCommand()==U_SPIFFS)LittleFS.end();
+    if(ArduinoOTA.getCommand()==U_SPIFFS){filesystemOTAInProgress=true;setFilesystemAvailable(false);LittleFS.end();}
     Serial.println("OTA Start");
   });
   ArduinoOTA.onEnd([]() {
@@ -2381,6 +2385,10 @@ void setup() {
     Serial.printf("OTA Progress: %u%%\r", (progress / (total / 100)));
   });
   ArduinoOTA.onError([](ota_error_t error) {
+    if(filesystemOTAInProgress){
+      const bool ready=LittleFS.begin(false);
+      setFilesystemAvailable(ready);initFaultStore(ready);filesystemOTAInProgress=false;
+    }
     Serial.printf("OTA Error[%u]: ", error);
     if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
     else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
