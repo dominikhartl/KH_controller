@@ -782,24 +782,13 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
 }
 
 void calibratePH(int bufferPH) {
+  if (!isPHAcquisitionReady()) { publishError("Configured pH sensor unavailable"); return; }
   // Read temperature for buffer pH compensation (DS18B20 → fallback to config)
   float calTemp=NAN;
   bool sensorTemperature=acquireTemperature(10000,3000,calTemp);
   if(!sensorTemperature){calTemp=configStore.getMeasTempC();publishMessage("Calibration temperature: configured fallback");}
   else publishMessage("Calibration temperature: fresh sensor reading");
   if(isAbortRequested()){publishError("Calibration cancelled");return;}
-  // A single calTempC is stored for all three buffer points. If this point is
-  // calibrated at a different temperature than the previous one (e.g. on
-  // another day), the piecewise slopes mix temperatures — warn the user.
-  {
-    float prevCalTemp = configStore.getCalTempC();
-    if (configStore.getCalTimestamp() > 0 && fabsf(calTemp - prevCalTemp) > 1.0f) {
-      char tw[96];
-      snprintf(tw, sizeof(tw), "Warning: cal temp %.1fC differs from previous %.1fC - calibrate all buffers in one session",
-               calTemp, prevCalTemp);
-      publishError(tw);
-    }
-  }
   if (!isfinite(calTemp)) { publishError("Calibration rejected: invalid temperature"); return; }
 
   char calMsg[64];
@@ -820,7 +809,10 @@ void calibratePH(int bufferPH) {
     delay(STIRRER_WARMUP_MS);
 
     // Let EZO stabilize on buffer solution with a few reads
-    for (int i = 0; i < 5; i++) ezoReadPH(calTemp);
+    for (int i = 0; i < 5; i++) {
+      if (isAbortRequested() || !isfinite(ezoReadPH(calTemp))) { stopStirrer(); publishError("Calibration cancelled or sensor unavailable"); return; }
+    }
+    if (isAbortRequested()) { stopStirrer(); return; }
 
     float actualPH = bufferPHAtTemp(bufferPH, calTemp);
     bool ok = ezoCalibrate(calPoint, actualPH);
@@ -865,31 +857,20 @@ void calibratePH(int bufferPH) {
   }
   v /= 5;
   stopStirrer();
+  if (isAbortRequested()) { publishError("Calibration cancelled; previous calibration preserved"); return; }
   if (!valid || !validCalibrationVoltage(v, maxV - minV, calTemp)) {
     publishError("Calibration rejected: invalid or unstable voltage; previous calibration preserved");
     return;
   }
-  configStore.setCalTempC(calTemp);
-  float actualPH;
-  bool ext = isExternalADCActive();
-  switch (bufferPH) {
-    case 4:
-      voltage_4PH = v;
-      if (ext) configStore.setVoltage4PHExt(v); else configStore.setVoltage4PH(v);
-      actualPH = bufferPHAtTemp(4, calTemp);
-      break;
-    case 7:
-      voltage_7PH = v;
-      if (ext) configStore.setVoltage7PHExt(v); else configStore.setVoltage7PH(v);
-      actualPH = bufferPHAtTemp(7, calTemp);
-      break;
-    case 10:
-      voltage_10PH = v;
-      if (ext) configStore.setVoltage10PHExt(v); else configStore.setVoltage10PH(v);
-      actualPH = bufferPHAtTemp(10, calTemp);
-      break;
-    default: return;
+  const uint32_t calibrationTime=(uint32_t)time(nullptr);
+  const bool ext=isExternalADCActive();
+  if (isAbortRequested() || !configStore.saveAnalogCalibration(ext,bufferPH,v,calTemp,calibrationTime)) {
+    publishError("Calibration not saved; previous calibration preserved"); return;
   }
+  voltage_4PH=ext?configStore.getVoltage4PHExt():configStore.getVoltage4PH();
+  voltage_7PH=ext?configStore.getVoltage7PHExt():configStore.getVoltage7PH();
+  voltage_10PH=ext?configStore.getVoltage10PHExt():configStore.getVoltage10PH();
+  float actualPH=bufferPHAtTemp(bufferPH,calTemp);
   updateCalibrationFit();
   uint32_t now = (uint32_t)time(nullptr);
   if (now > MIN_VALID_EPOCH) {

@@ -11,6 +11,10 @@ public:
   void getDeviceName(char* buf, size_t len);
   void setDeviceName(const char* name);
 
+  bool saveAnalogCalibration(bool external, int buffer, float voltage, float temperature, uint32_t timestamp);
+  float getCalibrationPointTemperature(int buffer, bool external);
+  float getCalibrationReferenceTemperature(bool external);
+
   // pH calibration voltages
   float getVoltage4PH();
   float getVoltage7PH();

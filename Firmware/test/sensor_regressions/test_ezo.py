@@ -10,6 +10,7 @@ code='''#include <cmath>
 using namespace std;
 float inputs[30];int ix=0,len=0;unsigned long tick=0;
 float ezoStabReadings[10];int ezoStabCount=0;
+bool isAbortRequested(){return false;}
 bool lastStabTimedOut=false;int stabTimeoutCount=0;
 unsigned long lastStabilizationMs=0,stabTotalMs=0;
 int stabilizationTimeoutMs=100;
@@ -23,7 +24,7 @@ unsigned long millis(){return tick++;}void esp_task_wdt_reset(){}
 float ezoReadPH(float){return ix<len?inputs[ix++]:NAN;}
 void run(){
 '''+s[a:b]+'''}
-void core(int nreadings){float pHReadings[100];int validReadings=0;
+void core(int nreadings){float pHReadings[100];int validReadings=0,requestedReadings=0;
 '''+core+'''
 pH=validReadings?pHReadings[0]:NAN;}
 int main(){

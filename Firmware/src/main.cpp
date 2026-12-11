@@ -1461,6 +1461,8 @@ KHResult measureKH() {
     return result;
   }
 
+  if (!isPHAcquisitionReady()) { publishError("Configured pH sensor unavailable"); isMeasuringKH=false; setMeasPhase(0); return result; }
+
   // Pre-measurement bubble-clearing fill — same routine as the Fill button.
   // Fill acid is flushed out before the sample, so it counts toward HCl tank
   // depletion but NOT toward the post-titration dilution compensation (hclPart).
@@ -2458,7 +2460,7 @@ void setup() {
     } else if (isExternalADCActive()) {
       publishMessage("ADS1115 external ADC active");
     } else if (isExternalADCFallback()) {
-      publishError("ADS1115 configured but not detected — using internal ADC");
+      publishError("Configured pH sensor unavailable — acquisition disabled");
     }
     if (isTMCDetected()) {
       publishMessage("TMC2209 stepper drivers active");

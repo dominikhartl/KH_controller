@@ -80,10 +80,43 @@ void ConfigStore::setTimezone(const char* tz) {
   prefs.putString("timezone", tz);
 }
 
+namespace {
+struct AnalogCalibrationRecord {
+  uint32_t magic = 0x4b485043;
+  float voltage[3];
+  float temperature[3];
+  uint32_t timestamp[3];
+};
+bool readAnalogRecord(Preferences& prefs, bool ext, AnalogCalibrationRecord& r) {
+  return prefs.getBytes(ext ? "ph_ext_pair" : "ph_int_pair", &r, sizeof(r)) == sizeof(r) && r.magic == 0x4b485043;
+}
+}
+float ConfigStore::getCalibrationReferenceTemperature(bool ext) {
+  AnalogCalibrationRecord r;
+  return readAnalogRecord(prefs, ext, r) ? 25.0f : getCalTempC();
+}
+float ConfigStore::getCalibrationPointTemperature(int buffer, bool ext) {
+  AnalogCalibrationRecord r;
+  return readAnalogRecord(prefs, ext, r) ? r.temperature[buffer == 4 ? 0 : buffer == 7 ? 1 : 2] : getCalTempC();
+}
+bool ConfigStore::saveAnalogCalibration(bool ext, int buffer, float value, float temperature, uint32_t ts) {
+  if ((buffer != 4 && buffer != 7 && buffer != 10) || !validCalibrationVoltage(value, 0, temperature)) return false;
+  AnalogCalibrationRecord r;
+  if (!readAnalogRecord(prefs, ext, r)) {
+    r.voltage[0] = ext ? getVoltage4PHExt() : getVoltage4PH();
+    r.voltage[1] = ext ? getVoltage7PHExt() : getVoltage7PH();
+    r.voltage[2] = ext ? getVoltage10PHExt() : getVoltage10PH();
+    for (int i=0; i<3; ++i) { r.temperature[i]=getCalTempC(); r.timestamp[i]=getCalTimestamp(); }
+  }
+  const int i=buffer == 4 ? 0 : buffer == 7 ? 1 : 2;
+  r.voltage[i]=value; r.temperature[i]=temperature; r.timestamp[i]=ts;
+  return prefs.putBytes(ext ? "ph_ext_pair" : "ph_int_pair", &r, sizeof(r)) == sizeof(r);
+}
+
 // pH calibration voltages
-float ConfigStore::getVoltage4PH() { return prefs.getFloat("v4ph", 1812.0); }
-float ConfigStore::getVoltage7PH() { return prefs.getFloat("v7ph", 1292.0); }
-float ConfigStore::getVoltage10PH() { return prefs.getFloat("v10ph", 900.0); }
+float ConfigStore::getVoltage4PH() { AnalogCalibrationRecord r; return readAnalogRecord(prefs, false, r) ? r.voltage[0] : prefs.getFloat("v4ph", 1812.0); }
+float ConfigStore::getVoltage7PH() { AnalogCalibrationRecord r; return readAnalogRecord(prefs, false, r) ? r.voltage[1] : prefs.getFloat("v7ph", 1292.0); }
+float ConfigStore::getVoltage10PH() { AnalogCalibrationRecord r; return readAnalogRecord(prefs, false, r) ? r.voltage[2] : prefs.getFloat("v10ph", 900.0); }
 void ConfigStore::setVoltage4PH(float v) { prefs.putFloat("v4ph", v); }
 void ConfigStore::setVoltage7PH(float v) { prefs.putFloat("v7ph", v); }
 void ConfigStore::setVoltage10PH(float v) { prefs.putFloat("v10ph", v); }
@@ -272,9 +305,9 @@ void ConfigStore::setPhSensorType(uint8_t t) {
   if (t > PH_SENSOR_EZO) t = PH_SENSOR_AUTO;
   prefs.putUChar("ph_sensor", t);
 }
-float ConfigStore::getVoltage4PHExt() { return prefs.getFloat("v4ph_ext", NAN); }
-float ConfigStore::getVoltage7PHExt() { return prefs.getFloat("v7ph_ext", NAN); }
-float ConfigStore::getVoltage10PHExt() { return prefs.getFloat("v10ph_ext", NAN); }
+float ConfigStore::getVoltage4PHExt() { AnalogCalibrationRecord r; return readAnalogRecord(prefs, true, r) ? r.voltage[0] : prefs.getFloat("v4ph_ext", NAN); }
+float ConfigStore::getVoltage7PHExt() { AnalogCalibrationRecord r; return readAnalogRecord(prefs, true, r) ? r.voltage[1] : prefs.getFloat("v7ph_ext", NAN); }
+float ConfigStore::getVoltage10PHExt() { AnalogCalibrationRecord r; return readAnalogRecord(prefs, true, r) ? r.voltage[2] : prefs.getFloat("v10ph_ext", NAN); }
 void ConfigStore::setVoltage4PHExt(float v) { prefs.putFloat("v4ph_ext", v); }
 void ConfigStore::setVoltage7PHExt(float v) { prefs.putFloat("v7ph_ext", v); }
 void ConfigStore::setVoltage10PHExt(float v) { prefs.putFloat("v10ph_ext", v); }

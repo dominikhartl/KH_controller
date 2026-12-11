@@ -12,6 +12,9 @@
 #include "tmc_driver.h"
 #include "temperature.h"
 
+extern bool isAbortRequested();
+static uint8_t selectedPHSensor = PH_SENSOR_AUTO;
+
 // Measurement state
 float voltage = 0;
 float pH = 0;
@@ -63,8 +66,12 @@ static float calBuf10 = DEFAULT_BUFFER_PH_10;
 // Calibration coefficients are pH/mV: inverse Nernst temperature scaling.
 static float nernstTempFactor = 1.0f;
 
+static float getCalibrationReferenceTemperature() {
+  return configStore.getCalibrationReferenceTemperature(isExternalADCActive());
+}
+
 void updateNernstTempCorrection(float measTempC) {
-  float calTempC = configStore.getCalTempC();
+  float calTempC = getCalibrationReferenceTemperature();
   float tMeasK = 273.15f + measTempC;
   float tCalK  = 273.15f + calTempC;
   nernstTempFactor = (isfinite(tMeasK) && isfinite(tCalK) && tMeasK > 0 && tCalK > 0)
@@ -78,8 +85,8 @@ static inline float voltageToPH(float v) {
   float corrAcidSlope = acidSlope * nernstTempFactor;
   float corrBaseSlope = baseSlope * nernstTempFactor;
   // Offsets are recomputed to still pass through pH 7 calibration point
-  float corrAcidOffset = calBuf7 - corrAcidSlope * voltage_7PH;
-  float corrBaseOffset = calBuf7 - corrBaseSlope * voltage_7PH;
+  float corrAcidOffset = 7.0f + (calBuf7-7.0f)*nernstTempFactor - corrAcidSlope * voltage_7PH;
+  float corrBaseOffset = 7.0f + (calBuf7-7.0f)*nernstTempFactor - corrBaseSlope * voltage_7PH;
   float result;
   if (v >= voltage_7PH) {
     result = corrAcidSlope * v + corrAcidOffset;
@@ -183,10 +190,12 @@ static bool ezoProbe() {
 
 // Read pH with temperature compensation. Returns NAN on error.
 float ezoReadPH(float tempC) {
-  if (!isfinite(tempC)) return NAN;
+  if (!isfinite(tempC) || isAbortRequested()) return NAN;
   for (int attempt = 0; attempt < 3; attempt++) {
+    if (isAbortRequested()) return NAN;
     ezoPH.send_read_with_temp_comp(tempC);
     delay(EZO_READ_DELAY_MS);
+    if (isAbortRequested()) return NAN;
     ezoPH.receive_read_cmd();
     if (ezoPH.get_error() == Ezo_board::SUCCESS) {
       float reading = ezoPH.get_last_received_reading();
@@ -199,6 +208,7 @@ float ezoReadPH(float tempC) {
 
 // Send calibration command to EZO. point = "mid", "low", or "high"
 bool ezoCalibrate(const char* point, float phValue) {
+  if (isAbortRequested()) return false;
   char cmd[32];
   snprintf(cmd, sizeof(cmd), "Cal,%s,%.2f", point, phValue);
   ezoPH.send_cmd(cmd);
@@ -299,7 +309,7 @@ float getEZOBaseSlope() { return ezoBaseSlopeCache; }
 const char* getActivePHSensor() {
   if (ezoActive()) return "EZO pH";
   if (useExternalADC && adsAvailable) return "ADS1115";
-  return "Internal";
+  return isPHAcquisitionReady() ? "Internal" : "Unavailable";
 }
 
 const char* getEZOInitLog() { return ezoInitLog; }
@@ -372,6 +382,7 @@ class ADCObservation {
 
 // Single ADS1115 conversion attempt (internal helper)
 static float readADS1115Once() {
+  if (isAbortRequested()) return NAN;
   ADCObservation observation(ADS_CONFIG_SINGLE_A0);
   // Start single-shot conversion
   Wire.beginTransmission(ADS1115_I2C_ADDR);
@@ -391,6 +402,7 @@ static float readADS1115Once() {
     if (Wire.requestFrom((uint8_t)ADS1115_I2C_ADDR, (uint8_t)2) != 2) return NAN;
     uint16_t cfg = ((uint16_t)Wire.read() << 8) | Wire.read();
     observation.config(cfg, ADS_CONFIG_SINGLE_A0);
+    if ((cfg & 0x7fff) != (ADS_CONFIG_SINGLE_A0 & 0x7fff)) return NAN;
     if (cfg & 0x8000) break;  // OS=1 means conversion complete
   }
   if (millis() - t0 >= 150) return NAN;  // conversion timeout
@@ -415,6 +427,7 @@ static float readADS1115MilliVolts() {
   // Retry up to 3 times with 50ms backoff — I2C glitches are common under WiFi load
   float mv = NAN;
   for (int attempt = 0; attempt < 3; attempt++) {
+    if (isAbortRequested()) return NAN;
     mv = readADS1115Once();
     if (!isnan(mv)) break;
     delay(50);
@@ -433,13 +446,14 @@ static float readADS1115MilliVolts() {
 // Oversampled ADC read with trimmed mean to reject noise spikes.
 // Sorts raw samples and discards top/bottom 25% before averaging.
 static float readADCTrimmed(int nSamples, int interSampleDelayMs) {
-  if (nSamples <= 0) return NAN;
+  if (nSamples <= 0 || !isPHAcquisitionReady() || isAbortRequested()) return NAN;
   static float adcBuf[ADC_OVERSAMPLING];  // 64 elements — always large enough
   int maxSamples = adsActive() ? ADS_OVERSAMPLING : ADC_OVERSAMPLING;
   if (nSamples > maxSamples) nSamples = maxSamples;
 
   int valid = 0;
   for (int i = 0; i < nSamples; i++) {
+    if (isAbortRequested()) return NAN;
     esp_task_wdt_reset();  // oversampled reads (esp. ADS retries) must not starve the WDT
     float sample;
     if (adsActive()) {
@@ -454,7 +468,7 @@ static float readADCTrimmed(int nSamples, int interSampleDelayMs) {
     }
   }
 
-  if (valid == 0) return NAN;
+  if (valid * 4 < nSamples * 3) return NAN;
   sortFloats(adcBuf, valid);
   // Trimmed mean: drop top + bottom 25% to reject outliers
   static const int TRIM_FRACTION_DENOM = 4;
@@ -475,6 +489,7 @@ void initADC() {
 
 void initExternalADC() {
   uint8_t sensorType = configStore.getPhSensorType();
+  selectedPHSensor = sensorType;
 
   // Skip I2C entirely if explicitly set to internal ADC
   if (sensorType == PH_SENSOR_INTERNAL) return;
@@ -518,7 +533,7 @@ void initExternalADC() {
   if (Wire.endTransmission() != 0) {
     adsFallback = true;
     useExternalADC = false;
-    Serial.println("ADS1115 not found at 0x48 — falling back to internal ADC");
+    Serial.println("ADS1115 not found at 0x48 — acquisition disabled; check configured sensor");
     return;
   }
 
@@ -549,18 +564,25 @@ void initExternalADC() {
     Serial.printf("ADS1115 initialized (test read: %.2f mV)\n", testMv);
   } else {
     adsFallback = true;
-    Serial.println("ADS1115 test read failed — falling back to internal ADC");
+    Serial.println("ADS1115 test read failed — acquisition disabled; check configured sensor");
   }
+}
+
+bool isPHAcquisitionReady() {
+  return selectedPHSensor == PH_SENSOR_INTERNAL || ezoActive() || adsActive();
 }
 
 bool isExternalADCActive() { return adsActive(); }
 bool isExternalADCFallback() { return adsFallback; }
 
 void updateCalibrationBuffers() {
-  float calTemp = configStore.getCalTempC();
-  calBuf4  = bufferPHAtTemp(4, calTemp);
-  calBuf7  = bufferPHAtTemp(7, calTemp);
-  calBuf10 = bufferPHAtTemp(10, calTemp);
+  const float reference = getCalibrationReferenceTemperature();
+  auto normalize = [&](int buffer) {
+    const float t=configStore.getCalibrationPointTemperature(buffer, isExternalADCActive());
+    // Convert each buffer's pH to the common reference-temperature electrode response.
+    return 7.0f + (bufferPHAtTemp(buffer,t)-7.0f)*(273.15f+reference)/(273.15f+t);
+  };
+  calBuf4=normalize(4); calBuf7=normalize(7); calBuf10=normalize(10);
 }
 
 // Fit a linear segment through (v1, ph1)-(v2, ph2). Returns false on degenerate dv.
@@ -591,6 +613,7 @@ void updateCalibrationFit() {
 }
 
 bool isCalibrationValid() {
+  if (!isPHAcquisitionReady()) return false;
   if (ezoActive()) return ezoCalPointsCache >= 2;
   if (isnan(voltage_4PH) || isnan(voltage_7PH) || isnan(voltage_10PH)) return false;
   if (voltage_4PH <= 0 || voltage_7PH <= 0 || voltage_10PH <= 0) return false;
@@ -601,7 +624,7 @@ bool isCalibrationValid() {
   // Nernst efficiency sanity check: reject physically impossible calibrations (70-120% of theoretical)
   // Inline computation to avoid circular call to getAcidEfficiency()->isCalibrationValid()
   float condSlope = (voltage_7PH - voltage_4PH) / (calBuf7 - calBuf4);
-  float nernst = NERNST_FACTOR * (273.15f + configStore.getCalTempC());
+  float nernst = NERNST_FACTOR * (273.15f + getCalibrationReferenceTemperature());
   float rawSlope = fabsf(condSlope) / PH_AMP_GAIN;
   float acidEff = (rawSlope / nernst) * 100.0f;
   if (acidEff < 70.0f || acidEff > 120.0f) return false;
@@ -637,7 +660,7 @@ float getAlkalineSlope() {
 // conditioned signal.
 static float slopeToEfficiency(float conditionedSlope) {
   if (isnan(conditionedSlope)) return NAN;
-  float nernst = NERNST_FACTOR * (273.15f + configStore.getCalTempC());
+  float nernst = NERNST_FACTOR * (273.15f + getCalibrationReferenceTemperature());
   float gain = PH_AMP_GAIN;
   float rawSlope = fabsf(conditionedSlope) / gain;
   return (rawSlope / nernst) * 100.0f;
@@ -753,6 +776,7 @@ const char* getProbeHealthDetail(char* reasonBuf, size_t reasonLen) {
 // to avoid false instability from ADC/WiFi noise spikes.
 static void waitForStabilization() {
   lastStabTimedOut = false;
+  if (!isPHAcquisitionReady() || isAbortRequested()) { lastStabTimedOut = true; return; }
 
   // EZO pH: stabilize in pH domain (readings already filtered by EZO internally)
   if (ezoActive()) {
@@ -768,7 +792,7 @@ static void waitForStabilization() {
     bool converged = false;
     int goodCount = 0;
     unsigned long lastYield = start;
-    while (millis() - start < (unsigned long)stabilizationTimeoutMs) {
+    while (!isAbortRequested() && millis() - start < (unsigned long)stabilizationTimeoutMs) {
       esp_task_wdt_reset();
       float curr = ezoReadPH(tempC);
       if (!isfinite(curr)) {
@@ -840,7 +864,7 @@ static void waitForStabilization() {
   int windowIdx = 0;    // next slot in circular buffer
   int windowFilled = 0; // how many slots have been written
   unsigned long lastYield = start;
-  while (millis() - start < (unsigned long)stabilizationTimeoutMs) {
+  while (!isAbortRequested() && millis() - start < (unsigned long)stabilizationTimeoutMs) {
     esp_task_wdt_reset();  // Feed watchdog — stabilization can take up to 30s
     float curr = readADCTrimmed(stabSamples, ADC_INTER_SAMPLE_DELAY_MS);
     if (isnan(curr)) {
@@ -921,8 +945,10 @@ void waitForPHStabilization() {
 
 // Core pH reading logic shared by measurePH and measurePHStabilized
 static void measurePHCore(int nreadings) {
+  if (!isPHAcquisitionReady() || isAbortRequested() || nreadings <= 0) { pH = NAN; return; }
   static float pHReadings[100];
   int validReadings = 0;
+  int requestedReadings = 0;
 
   if (ezoActive()) {
     float tempC = getMeasurementTemperatureC();
@@ -932,10 +958,14 @@ static void measurePHCore(int nreadings) {
     for (int i = 0; i < ezoStabCount; i++) {
       pHReadings[validReadings++] = ezoStabReadings[i];
     }
+    requestedReadings = ezoStabCount;
     ezoStabCount = 0;
 
     int maxReadings = (nreadings > 7) ? 7 : nreadings;  // Each read is 900ms
+    requestedReadings += maxReadings;
     for (int t = 0; t < maxReadings; t++) {
+      if (isAbortRequested()) { pH = NAN; return; }
+      if (stabYieldCallback) stabYieldCallback();
       float reading = ezoReadPH(tempC);
       if (!isnan(reading) && reading > 0.0f && reading < 14.0f) {
         pHReadings[validReadings++] = reading;
@@ -945,7 +975,10 @@ static void measurePHCore(int nreadings) {
   } else {
     const int maxReadings = (nreadings > 100) ? 100 : nreadings;
     int oversample = effectiveOversampling();
+    requestedReadings += maxReadings;
     for (int t = 0; t < maxReadings; t++) {
+      if (isAbortRequested()) { pH = NAN; return; }
+      if (stabYieldCallback) stabYieldCallback();
       voltage = readADCTrimmed(oversample, ADC_INTER_SAMPLE_DELAY_MS);
 
       float calculatedPH = voltageToPH(voltage);
@@ -959,7 +992,7 @@ static void measurePHCore(int nreadings) {
     }
   }
 
-  if (validReadings == 0) {
+  if (requestedReadings <= 0 || validReadings * 4 < requestedReadings * 3) {
     pH = NAN;
     return;
   }
@@ -983,14 +1016,19 @@ void measurePHStabilized(int nreadings) {
 // Fast pH measurement — no stabilization, reduced oversampling
 // For use far from endpoint where ±0.3 pH accuracy is sufficient
 void measurePHFast(int nreadings) {
+  if (!isPHAcquisitionReady() || isAbortRequested() || nreadings <= 0) { pH = NAN; return; }
   static float pHReadings[100];
   int validReadings = 0;
+  int requestedReadings = 0;
 
   if (ezoActive()) {
     // EZO: 2 reads max for fast mode (1.8s)
     float tempC = getMeasurementTemperatureC();
     int maxReadings = (nreadings > 2) ? 2 : nreadings;
+    requestedReadings += maxReadings;
     for (int t = 0; t < maxReadings; t++) {
+      if (isAbortRequested()) { pH = NAN; return; }
+      if (stabYieldCallback) stabYieldCallback();
       float reading = ezoReadPH(tempC);
       if (!isnan(reading) && reading > 0.0f && reading < 14.0f) {
         pHReadings[validReadings++] = reading;
@@ -1000,7 +1038,10 @@ void measurePHFast(int nreadings) {
   } else {
     const int maxReadings = (nreadings > 100) ? 100 : nreadings;
     int oversampleFast = effectiveOversamplingFast();
+    requestedReadings += maxReadings;
     for (int t = 0; t < maxReadings; t++) {
+      if (isAbortRequested()) { pH = NAN; return; }
+      if (stabYieldCallback) stabYieldCallback();
       voltage = readADCTrimmed(oversampleFast, ADC_INTER_SAMPLE_DELAY_FAST_MS);
       float calculatedPH = voltageToPH(voltage);
       if (!isnan(calculatedPH) && calculatedPH > 0.0 && calculatedPH < 14.0) {
@@ -1010,7 +1051,7 @@ void measurePHFast(int nreadings) {
     }
   }
 
-  if (validReadings == 0) {
+  if (requestedReadings <= 0 || validReadings * 4 < requestedReadings * 3) {
     pH = NAN;
     return;
   }
@@ -1023,6 +1064,7 @@ void measurePHFast(int nreadings) {
 // Feeds pH calibration — NAN readings (I2C glitches) must be dropped before
 // sorting: NaN comparisons break sortFloats and would corrupt the median.
 float measureVoltage(int nreadings) {
+  if (!isPHAcquisitionReady() || isAbortRequested() || nreadings <= 0) return NAN;
   waitForStabilization();
 
   static float voltageReadings[100];
@@ -1031,11 +1073,13 @@ float measureVoltage(int nreadings) {
   int oversample = effectiveOversampling();
   int valid = 0;
   for (int t = 0; t < maxReadings; t++) {
+    if (isAbortRequested()) return NAN;
+    if (stabYieldCallback) stabYieldCallback();
     float v = readADCTrimmed(oversample, ADC_INTER_SAMPLE_DELAY_MS);
     if (!isnan(v)) voltageReadings[valid++] = v;
     delay(MEASUREMENT_DELAY_MS);
   }
-  if (valid == 0) {
+  if (valid * 4 < maxReadings * 3 || isAbortRequested()) {
     voltage = NAN;
     return NAN;
   }

@@ -27,6 +27,7 @@ extern float voltage_10PH;
 
 // Initialize ADC with calibrated attenuation
 void initADC();
+bool isPHAcquisitionReady();
 
 // Initialize external pH sensor — ADS1115 or EZO (call after configStore.begin())
 void initExternalADC();
