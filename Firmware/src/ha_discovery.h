@@ -27,3 +27,5 @@ extern char topicMeasuring[60];
 extern char topicNextMeas[60];
 
 #endif // HA_DISCOVERY_H
+
+bool wasDiscoveryDelivered();

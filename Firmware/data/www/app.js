@@ -10,8 +10,8 @@
   var lastMsgTime = 0;
 
   function connect() {
-    var host = location.hostname;
-    ws = new WebSocket('ws://' + host + '/ws');
+    var host = location.host;
+    ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + host + '/ws');
     ws.onopen = function() {
       if (reconnTimer) { clearTimeout(reconnTimer); reconnTimer = null; }
       reconnDelay = 3000;  // Reset backoff on successful connection
@@ -299,13 +299,14 @@
     // KH gauge (only update when field present — light broadcasts omit NVS-backed values)
     if (d.kh !== undefined) {
       var khVal = (d.kh > 0) ? d.kh : 0;
-      setText('val-kh', (d.kh > 0) ? d.kh.toFixed(1) : '--');
+      setText('val-kh', (d.kh > 0) ? d.kh.toFixed(2) : '--');
       setKhStatusPill(d.kh);
     }
 
     // KH slope, intercept, and trend line parameters from server
-    if (d.khSlope != null) {
-      serverSlope = parseFloat(d.khSlope);
+    if (d.khSlope !== undefined) {
+      serverSlope = d.khSlope === null ? NaN : parseFloat(d.khSlope);
+      if(d.khSlope===null){serverIntercept=NaN;serverSlopeT0=0;serverSlopeNPts=0;}
       if (d.khIntercept != null) serverIntercept = parseFloat(d.khIntercept);
       if (d.khSlopeT0 != null) serverSlopeT0 = d.khSlopeT0;
       if (d.slopeNPts != null) serverSlopeNPts = d.slopeNPts;
@@ -344,8 +345,11 @@
       setInput('cfg-hcl_volume', d.hclVol);
       updateAlerts({hclVol:d.hclVol});
     }
-    ['khTs','samplePhTs'].forEach(function(key) { if (d[key] !== undefined) freshness[key]=d[key]; });
+    ['khTs','samplePhTs','chamberPhTs'].forEach(function(key) { if (d[key] !== undefined) freshness[key]=d[key]; });
     updateFreshness();
+    updateAlerts(d);
+    if(d.acceptedRunId!==undefined) setText('accepted-run','Accepted run: #'+d.acceptedRunId);
+    if(d.curveRunId!==undefined) setText('curve-run','Displayed curve: #'+d.curveRunId);
     if (d.latestAttempt) {
       var attempt=d.latestAttempt;
       setText('latest-attempt', 'Latest attempt: '+attempt.status+(Number.isFinite(attempt.value) ? ' · '+attempt.value.toFixed(2)+' dKH' : '')+' · '+fmtDate(attempt.ts)+(attempt.reason ? ' · '+attempt.reason : ''));
@@ -794,7 +798,7 @@
     setText('history-status', !wsOk ? 'Disconnected — showing retained chart data.' : historyErrors['chart-'+mode] ? historyErrors['chart-'+mode]+' — change range to retry.' : mode === 'live' ? (isMeasuring ? 'Live measurement' : 'Last available titration curve') : historyLoading['chart-'+mode] ? 'Loading selected range…' : data && data.length ? '' : 'No data in this range.');
   }
   function updateFreshness() {
-    [['kh-meta','khTs','Last accepted KH'],['ph-meta','samplePhTs','Sample at KH test']].forEach(function(item) {
+    [['kh-meta','khTs','Last accepted KH'],['ph-meta','samplePhTs','Sample at KH test'],['chamber-meta','chamberPhTs','Chamber reading']].forEach(function(item) {
       var ts = freshness[item[1]], el = document.getElementById(item[0]); if (!el) return;
       el.textContent = item[2] + ': ' + (ts >= 946684800 ? fmtDate(ts)+' · '+fmtAgo(Math.max(0,Math.floor(Date.now()/1000-ts))) : 'time unavailable');
       el.title = ts >= 946684800 ? new Date(ts*1000).toLocaleString() : 'Measurement time unavailable';
@@ -2174,14 +2178,17 @@
     if (stText) stText.textContent = label;
   }
   // Alerts strip — accumulate from various state updates, dedup by key
-  var _alertState = { hcl: false, probe: false, calOld: false };
+  var _alertState = { hcl: false, probe: false, calOld: false, motor: false, failed: false, storage: false, stale: false, sensor: false };
   function updateAlerts(d) {
     var alerts = document.getElementById('alerts');
     if (!alerts) return;
+    [['motor_fault','motor'],['measurement_failed','failed'],['storage_fault','storage'],['measurementStale','stale']].forEach(function(pair){if(d[pair[0]]!==undefined)_alertState[pair[1]]=!!d[pair[0]];});
+    if(d.phSensorReady!==undefined)_alertState.sensor=!d.phSensorReady;
     if (d.hclVol !== undefined) _alertState.hcl = (d.hclVol >= 0 && d.hclVol < 200);
     if (d.probeHealth !== undefined) _alertState.probe = (d.probeHealth === 'Replace');
     if (d.calAge !== undefined) _alertState.calOld = (d.calAge >= 30);
     var html = '';
+    [['motor','Pump fault — check System before measuring'],['failed','Latest KH test failed — accepted value is unchanged'],['storage','Storage fault — export evidence and check free space'],['sensor','Selected pH sensor unavailable — measurement blocked'],['stale','Accepted KH is stale or its timestamp is unavailable']].forEach(function(pair){if(_alertState[pair[0]])html+='<div class="alert alert-red"><span class="a-dot"></span><span class="a-text">'+pair[1]+'</span></div>';});
     if (_alertState.hcl) html += '<div class="alert alert-red"><span class="a-dot"></span><span class="a-text">HCl tank low — refill soon</span></div>';
     if (_alertState.probe) html += '<div class="alert alert-red"><span class="a-dot"></span><span class="a-text">pH probe needs replacement</span></div>';
     if (_alertState.calOld) html += '<div class="alert warn"><span class="a-dot"></span><span class="a-text">pH calibration is over 30 days old</span></div>';

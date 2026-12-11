@@ -1,3 +1,4 @@
+#include <atomic>
 #include "fault_store.h"
 #include <Arduino.h>
 #include <LittleFS.h>
@@ -27,7 +28,9 @@ static void appendLocked(const char* message,const MotorFaultRecord* motor=nullp
   if(motor)e.motor=*motor;
   journal.append(e);dirty=true;++status.revision;
 }
-RecoveryStatus copyRecoveryStatus(){portENTER_CRITICAL(&mux);auto s=status;portEXIT_CRITICAL(&mux);return s;}
+static bool evidenceStorageFault=false;
+void markEvidenceStorageFault(){portENTER_CRITICAL(&mux);evidenceStorageFault=true;++status.revision;portEXIT_CRITICAL(&mux);}
+RecoveryStatus copyRecoveryStatus(){portENTER_CRITICAL(&mux);auto s=status;s.storageFault=s.storageFault||evidenceStorageFault;portEXIT_CRITICAL(&mux);return s;}
 FaultJournal copyFaultHistory(){portENTER_CRITICAL(&mux);auto j=journal;portEXIT_CRITICAL(&mux);return j;}
 void recordMotorFault(const MotorFaultRecord& r){
   portENTER_CRITICAL(&mux);
@@ -75,8 +78,13 @@ void initFaultStore(bool filesystemReady){
   status.storageFault=((fileMask&1)&&!av)||((fileMask&2)&&!bv);
   ready=true;
 }
+static std::atomic<bool> faultFilesLocked{false};
+bool tryLockFaultFiles(){bool expected=false;return faultFilesLocked.compare_exchange_strong(expected,true);}
+void unlockFaultFiles(){faultFilesLocked.store(false);}
 void serviceFaultStore(bool stopped){
   if(!ready||!stopped||!dirty)return;
+  if(!tryLockFaultFiles())return;
+  struct Unlock{~Unlock(){unlockFaultFiles();}}unlock;
   uint32_t now=millis();if(lastWriteTry && now-lastWriteTry<5000)return;lastWriteTry=now;
   DiskSnapshot s;portENTER_CRITICAL(&mux);s.data=journal;s.state=status;portEXIT_CRITICAL(&mux);s.checksum=diskChecksum(s);
   // Write the alternate slot based on the last durable sequence, not event parity.
@@ -92,7 +100,7 @@ void serviceFaultStore(bool stopped){
   if(!ok)Serial.println("Fault evidence persistence failed; retained in RAM");
 }
 void addRecoveryJson(JsonObject out){
-  portENTER_CRITICAL(&mux);auto s=status;auto j=journal;portEXIT_CRITICAL(&mux);
+  portENTER_CRITICAL(&mux);auto s=status;s.storageFault=s.storageFault||evidenceStorageFault;auto j=journal;portEXIT_CRITICAL(&mux);
   out["motor_fault"]=s.motorFault;out["measurement_failed"]=s.measurementFailed;out["recovering"]=s.recovering;out["storage_fault"]=s.storageFault;
   // ArduinoJson treats const char array references as static strings. These
   // snapshots are local: decay to pointers so the document owns copied text.

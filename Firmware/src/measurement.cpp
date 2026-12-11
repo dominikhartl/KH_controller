@@ -13,6 +13,7 @@
 #include "temperature.h"
 
 extern bool isAbortRequested();
+extern void recordChamberPHTimestamp();
 static uint8_t selectedPHSensor = PH_SENSOR_AUTO;
 
 // Measurement state
@@ -999,6 +1000,7 @@ static void measurePHCore(int nreadings) {
 
   sortFloats(pHReadings, validReadings);
   pH = medianFilteredMean(pHReadings, validReadings, PH_OUTLIER_THRESHOLD);
+  recordChamberPHTimestamp();
 }
 
 // pH measurement with adaptive stabilization, oversampling, and outlier removal
@@ -1058,6 +1060,7 @@ void measurePHFast(int nreadings) {
 
   sortFloats(pHReadings, validReadings);
   pH = medianFilteredMean(pHReadings, validReadings, PH_FAST_OUTLIER_THRESHOLD);
+  recordChamberPHTimestamp();
 }
 
 // Voltage measurement with adaptive stabilization and oversampling.

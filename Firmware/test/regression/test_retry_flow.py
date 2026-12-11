@@ -24,6 +24,7 @@ int measurementActivity=0;struct ActivityScope{ActivityScope(int){}};
 bool rawMeasurementActive=false,aborted=false;int calls=0,curve=0,records=0;
 TitrationStep steps[3];TitrationStep* g_titrProgram=steps;int g_titrProgramLen=1;bool g_titrProgramTrunc=false;
 std::vector<KHResult> input;std::vector<float> published;
+void markMeasurementFailed(){}
 void publishMessage(const char*){}void publishError(const char*){}void broadcastState(){}
 int getRecentKHValuesWithTime(uint32_t*,float*,int){return 1;}
 KHPrediction predictKH(uint32_t*,float*,int,uint32_t){return {};}
@@ -45,8 +46,8 @@ void reset(float a,float b){calls=records=0;published.clear();input={{a},{b}};ab
 int main(){
  reset(8.1,9);runSingleKH(false);assert(calls==1&&records==1&&published[0]==8.1f);
  reset(9,8.2);runSingleKH(false);assert(calls==2&&records==2&&published[0]==8.2f&&curve==2&&steps[0].id==2);
- reset(9,10);runSingleKH(false);assert(calls==2&&records==2&&published[0]==9&&curve==1&&steps[0].id==1);
- reset(9,NAN);runSingleKH(false);assert(calls==2&&published[0]==9&&curve==1);
+ reset(9,10);runSingleKH(false);assert(calls==2&&records==2&&published[0]==9&&curve==2&&steps[0].id==1);
+ reset(9,NAN);runSingleKH(false);assert(calls==2&&published[0]==9&&curve==2);
  reset(9,8);input[1].hardwareFault=true;runSingleKH(false);assert(calls==2&&published.empty());
  reset(9,8);input[0].hardwareFault=true;runSingleKH(false);assert(calls==1&&published.empty());
  reset(9,8);runSingleKH(true);assert(calls==1&&published.empty());
@@ -60,4 +61,4 @@ with tempfile.TemporaryDirectory() as d:
  p=Path(d)/'test.cpp';p.write_text(code+s[a:b]+s[pa:pb]+'}\n'+tests)
  subprocess.run(['c++','-std=c++17','-I'+str(root/'src'),str(p),'-o',d+'/test'],check=True)
  subprocess.run([d+'/test'],check=True)
-print('Production retry flow: selection, curve/program pairing, faults, abort, raw and failed runs PASS')
+print('Production retry flow: selection, latest curve and selected program, faults, abort, raw and failed runs PASS')

@@ -1,3 +1,4 @@
+extern void publishError(const char*);
 #include "ha_discovery.h"
 #include "ha_input.h"
 #include "monitoring_payload.h"
@@ -132,8 +133,11 @@ static void mqttPacedDelay(unsigned long ms) {
   }
 }
 
+static bool discoveryDeliveryFailed=false;
+bool wasDiscoveryDelivered(){return !discoveryDeliveryFailed;}
 static void publishDiscoveryPayload(const char* discoveryTopic, JsonDocument& doc) {
   char buf[768];
+  if(measureJson(doc)>=sizeof(buf)){discoveryDeliveryFailed=true;return;}
   size_t len = serializeJson(doc, buf, sizeof(buf));
   bool ok = mqttManager.publish(discoveryTopic, buf, true);
   if (!ok) {
@@ -141,6 +145,7 @@ static void publishDiscoveryPayload(const char* discoveryTopic, JsonDocument& do
     mqttPacedDelay(200);
     ok = mqttManager.publish(discoveryTopic, buf, true);
     if (!ok) {
+      discoveryDeliveryFailed=true;
       Serial.printf("HA Discovery FAILED: %s (len=%u)\n", discoveryTopic, (unsigned)len);
     }
   }
@@ -227,6 +232,7 @@ static void publishSelectDiscovery(const char* id, const char* name,
 }
 
 void publishAllDiscovery() {
+  discoveryDeliveryFailed=false;
   initTopics();
 
   char cmdTopic[50];
@@ -266,6 +272,20 @@ void publishAllDiscovery() {
     mqttManager.publish(topic, "", true);
     snprintf(topic, sizeof(topic), "%s/kh_smooth", deviceName);
     mqttManager.publish(topic, "", true);
+  }
+  publishSensorDiscovery("last_accepted_time", "Last accepted KH time", topicRecovery,
+                         nullptr,"timestamp","{{ as_datetime(value_json.last_accepted) if value_json.last_accepted >= 1700000000 else none }}","diagnostic",nullptr);
+  publishSensorDiscovery("last_sample_time", "Sample pH acquisition time", topicRecovery,
+                         nullptr,"timestamp","{{ as_datetime(value_json.last_sample) if value_json.last_sample >= 1700000000 else none }}","diagnostic",nullptr);
+  publishSensorDiscovery("measurement_age", "KH measurement age", topicRecovery,
+                         "s","duration","{{ value_json.measurement_age_s }}","diagnostic");
+  for (const char* id : {"measurement_stale", "ph_sensor_fault"}) {
+    JsonDocument doc; char uid[64], tpl[120];
+    beginDiscoveryPayload(doc,id,!strcmp(id,"measurement_stale")?"KH measurement stale":"pH acquisition fault",uid,sizeof(uid));
+    doc["stat_t"]=topicRecovery;doc["dev_cla"]="problem";doc["ent_cat"]="diagnostic";
+    snprintf(tpl,sizeof(tpl),"{{ 'ON' if value_json.%s else 'OFF' }}",id);
+    doc["val_tpl"]=tpl;doc["pl_on"]="ON";doc["pl_off"]="OFF";
+    finishDiscoveryPayload(doc,"binary_sensor",id);
   }
   publishSensorDiscovery("khv3_ph", "Sample pH", startPhTopic, "pH", nullptr, nullptr, nullptr);
   { char slopeTopic[50];
@@ -397,7 +417,7 @@ void publishAllDiscovery() {
 
 
   publishNumberDiscovery("khv3_hcl_vol", "Acid remaining",
-                          topicCfgHclVol, topicCfgHclVolSet, 0, 5000, 1, "mL");
+                          topicCfgHclVol, topicCfgHclVolSet, 0, 20000, 1, "mL");
 
 
 
@@ -548,17 +568,20 @@ void handleConfigSet(const char* topic, const char* payload) {
       strcmp(topic, topicCfgIntervalHoursSet) && strcmp(topic, topicCfgAnchorTimeSet)) return;
   ConfigMutationGuard mutationGuard;
   if (!mutationGuard) return;
+  configStore.beginWriteCheck();
 
   if (strcmp(topic, topicCfgHclVolSet) == 0) {
     float val;
     if (!HAInput::volume(payload, val)) return;
     configStore.setHClVolume(val);
+    updateCachedHClVol(configStore.getHClVolume());
     mqttManager.publish(topicCfgHclVol, String(configStore.getHClVolume(), 0).c_str(), true);
   } else if (strcmp(topic, topicCfgSchedModeSet) == 0) {
     uint8_t mode;
     if (!HAInput::mode(payload, mode)) return;
     configStore.setScheduleMode(mode);
     scheduler.resetDailyFlags();
+    mode=configStore.getScheduleMode();
     const char* modeStr = (mode == 2) ? "never" : (mode == 1) ? "interval" : "custom";
     mqttManager.publish(topicCfgSchedMode, modeStr, true);
   } else if (strcmp(topic, topicCfgIntervalHoursSet) == 0) {
@@ -574,10 +597,11 @@ void handleConfigSet(const char* topic, const char* payload) {
     configStore.setAnchorTime(mins);
     scheduler.resetDailyFlags();
     char timeBuf[6];
-    minsToTimeStr(mins, timeBuf, sizeof(timeBuf));
+    minsToTimeStr(configStore.getAnchorTime(), timeBuf, sizeof(timeBuf));
     mqttManager.publish(topicCfgAnchorTime, timeBuf, true);
   }
 
+  if (!configStore.writesSucceeded()) publishError("Settings could not be saved to NVS");
   // Push updated config to WebSocket clients immediately
   broadcastState();
 }
@@ -588,7 +612,7 @@ void handleConfigSet(const char* topic, const char* payload) {
 void publishRecoveryMonitoring(bool force) {
   static bool connected=false,pending=false;
   static uint32_t lastTry=0,lastSent=0;
-  static char previous[1450]={};
+  static char previous[1900]={};
   bool online=mqttManager.isConnected();
   if(!online){connected=false;return;}
   if(!topicRecovery[0])return;
@@ -599,7 +623,21 @@ void publishRecoveryMonitoring(bool force) {
   static float fallback=23;static bool legacy=false;
   if(!motorsAreMoving()){fallback=configStore.getMeasTempC();legacy=configStore.getDriverMode(true)==2||configStore.getDriverMode(false)==2;}
   fillRecoveryPayload(doc.to<JsonObject>(),s,t,fallback,legacy);
-  char payload[1450];if(measureJson(doc)>=sizeof(payload))return;
+  const Observation accepted=getAcceptedObservation();
+  ObservationState observationState; observationState.accepted=accepted;
+  static uint32_t maximumAge=86400;
+  if (!motorsAreMoving()) maximumAge=scheduler.freshnessLimitSeconds();
+  const uint32_t epochNow=(uint32_t)time(nullptr);
+  const bool stale=observationState.stale(epochNow,maximumAge);
+  doc["last_accepted"]=accepted.completedTimestamp;
+  doc["last_sample"]=accepted.sampleTimestamp;
+  if (accepted.completedTimestamp>=1700000000U && epochNow>=accepted.completedTimestamp) doc["measurement_age_s"]=epochNow-accepted.completedTimestamp;
+  else doc["measurement_age_s"]=nullptr;
+  doc["measurement_stale"]=stale; doc["ph_sensor_fault"]=!isPHAcquisitionReady();
+  doc["active_ph_sensor"]=getActivePHSensor();
+  doc["accepted_run_id"]=accepted.runId;
+  doc["problem"]=doc["problem"].as<bool>() || stale || !isPHAcquisitionReady();
+  char payload[1900];if(measureJson(doc)>=sizeof(payload))return;
   serializeJson(doc,payload,sizeof(payload));
   if(!pending&&!force&&!strcmp(payload,previous)&&(uint32_t)(now-lastSent)<30000)return;
   char errorTopic[60];snprintf(errorTopic,sizeof(errorTopic),"%s/error",deviceName);

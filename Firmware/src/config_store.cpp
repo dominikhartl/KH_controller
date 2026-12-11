@@ -318,59 +318,52 @@ void ConfigStore::setSampleSpreadCycle(bool v) { prefs.putBool("samp_sc", v); }
 bool ConfigStore::getTitrateSpreadCycle() { return prefs.getBool("titr_sc", false); }
 void ConfigStore::setTitrateSpreadCycle(bool v) { prefs.putBool("titr_sc", v); }
 
+Observation ConfigStore::getObservation(bool accepted) {
+  Observation result;
+  if (prefs.getBytes(accepted ? "observation" : "attempt", &result, sizeof(result)) != sizeof(result) || result.magic != 0x4b484f31) return Observation{};
+  return result;
+}
+bool ConfigStore::saveObservation(const Observation& result, bool accepted) {
+  if (accepted && !result.valid()) return false;
+  return prefs.putBytes(accepted ? "observation" : "attempt", &result, sizeof(result)) == sizeof(result);
+}
+
 // Last measurement results
-float ConfigStore::getLastKH() { return prefs.getFloat("last_kh", 0); }
-float ConfigStore::getLastStartPH() { return prefs.getFloat("last_sph", 0); }
+float ConfigStore::getLastKH() { auto o=getObservation(true); return o.valid()?o.kh:prefs.getFloat("last_kh", 0); }
+float ConfigStore::getLastStartPH() { auto o=getObservation(true); return o.valid()?o.samplePH:prefs.getFloat("last_sph", 0); }
 void ConfigStore::setLastKH(float v) { prefs.putFloat("last_kh", v); }
 void ConfigStore::setLastStartPH(float v) { prefs.putFloat("last_sph", v); }
 
-// Schedule
-uint8_t ConfigStore::getScheduleCount() { return prefs.getUChar("sched_cnt", 4); }
-
-uint16_t ConfigStore::getScheduleTime(uint8_t index) {
-  char key[10];
-  snprintf(key, sizeof(key), "sched_%d", index);
-  // Defaults: 02:00, 08:00, 14:00, 20:00
-  uint16_t defaults[] = {120, 480, 840, 1200, 0, 0, 0, 0};
-  return prefs.getUShort(key, (index < 8) ? defaults[index] : 0);
+// One NVS blob makes a complete schedule update power-loss atomic.
+ConfigStore::ScheduleConfig ConfigStore::getScheduleConfig() {
+  ScheduleConfig r;
+  if(prefs.getBytes("schedule",&r,sizeof(r))==sizeof(r) && r.magic==0x4b485331 && r.count<=8 && r.mode<=2) return r;
+  r=ScheduleConfig{};
+  r.count=prefs.getUChar("sched_cnt",4); if(r.count>8)r.count=8;
+  r.mode=prefs.getUChar("sched_mode",1);
+  r.interval=prefs.getUChar("sched_intv",6);
+  r.anchor=prefs.getUShort("sched_anch",1200);
+  for(int i=0;i<8;i++){char key[10];snprintf(key,sizeof(key),"sched_%d",i);r.slots[i]=prefs.getUShort(key,r.slots[i]);}
+  return r;
 }
-
-void ConfigStore::setScheduleCount(uint8_t count) {
-  if (count > 8) count = 8;
-  prefs.putUChar("sched_cnt", count);
+bool ConfigStore::saveScheduleConfig(const ScheduleConfig& r) {
+  if(r.magic!=0x4b485331 || r.count>8 || r.mode>2 || r.anchor>1439) return false;
+  const uint8_t valid[]={1,2,3,4,6,8,12,24}; bool intervalOK=false;
+  for(auto h:valid)if(h==r.interval)intervalOK=true;
+  if(!intervalOK)return false;
+  for(auto t:r.slots)if(t>1439)return false;
+  return prefs.putBytes("schedule",&r,sizeof(r))==sizeof(r);
 }
-
-void ConfigStore::setScheduleTime(uint8_t index, uint16_t minutesFromMidnight) {
-  if (index >= 8) return;
-  if (minutesFromMidnight > 1439) minutesFromMidnight = 1439;
-  char key[10];
-  snprintf(key, sizeof(key), "sched_%d", index);
-  prefs.putUShort(key, minutesFromMidnight);
-}
-
-// Schedule mode
-uint8_t ConfigStore::getScheduleMode() { return prefs.getUChar("sched_mode", 1); }
-void ConfigStore::setScheduleMode(uint8_t mode) {
-  if (mode > 2) mode = 0;  // 0=custom, 1=interval, 2=never
-  prefs.putUChar("sched_mode", mode);
-}
-
-// Interval mode parameters
-uint8_t ConfigStore::getIntervalHours() { return prefs.getUChar("sched_intv", 6); }
-bool ConfigStore::setIntervalHours(uint8_t h) {
-  const uint8_t valid[] = {1, 2, 3, 4, 6, 8, 12, 24};
-  bool ok = false;
-  for (int i = 0; i < 8; i++) { if (h == valid[i]) { ok = true; break; } }
-  if (!ok) return false;
-  prefs.putUChar("sched_intv", h);
-  return true;
-}
-
-uint16_t ConfigStore::getAnchorTime() { return prefs.getUShort("sched_anch", 1200); }
-void ConfigStore::setAnchorTime(uint16_t mins) {
-  if (mins > 1439) mins = 1439;
-  prefs.putUShort("sched_anch", mins);
-}
+uint8_t ConfigStore::getScheduleCount(){return getScheduleConfig().count;}
+uint16_t ConfigStore::getScheduleTime(uint8_t i){return i<8?getScheduleConfig().slots[i]:0;}
+void ConfigStore::setScheduleCount(uint8_t c){auto r=getScheduleConfig();r.count=c;saveScheduleConfig(r);}
+void ConfigStore::setScheduleTime(uint8_t i,uint16_t t){if(i>=8)return;auto r=getScheduleConfig();r.slots[i]=t;saveScheduleConfig(r);}
+uint8_t ConfigStore::getScheduleMode(){return getScheduleConfig().mode;}
+void ConfigStore::setScheduleMode(uint8_t m){auto r=getScheduleConfig();r.mode=m;saveScheduleConfig(r);}
+uint8_t ConfigStore::getIntervalHours(){return getScheduleConfig().interval;}
+bool ConfigStore::setIntervalHours(uint8_t h){auto r=getScheduleConfig();r.interval=h;return saveScheduleConfig(r);}
+uint16_t ConfigStore::getAnchorTime(){return getScheduleConfig().anchor;}
+void ConfigStore::setAnchorTime(uint16_t m){auto r=getScheduleConfig();r.anchor=m;saveScheduleConfig(r);}
 
 // Calibration timestamps
 uint32_t ConfigStore::getCalTimestamp() { return prefs.getULong("cal_ts", 0); }

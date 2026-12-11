@@ -7,7 +7,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 class SchedulerAcceptanceTests(unittest.TestCase):
     def test_rejected_due_measurement_retries(self):
         source = (ROOT/'src/scheduler.cpp').read_text()
-        body = source[source.index('void Scheduler::loop()'):source.index('bool Scheduler::isTimeSynced()')]
+        body = source[source.index('void Scheduler::loop()'):source.index('uint32_t Scheduler::freshnessLimitSeconds()')]
         code = r'''
 #include <cassert>
 #include <cstring>
@@ -17,13 +17,14 @@ unsigned long nowMs=600000;
 unsigned long millis(){return nowMs;}
 bool getLocalTime(tm* t){memset(t,0,sizeof(*t)); t->tm_hour=12; t->tm_mday=3; return true;}
 struct { void println(const char*){} void printf(const char*,...){} } Serial;
-struct {int getScheduleMode(){return 0;}} configStore;
+struct {int getScheduleMode(){return 0;} int getIntervalHours(){return 6;}} configStore;
 constexpr time_t MIN_VALID_EPOCH=1700000000;
 struct Scheduler{
   bool (*callback)()=nullptr;
   bool timeSynced=true, alreadyRanToday[24]={};
   uint8_t lastDay=3;
-  unsigned long lastMeasurementTime=1;
+  unsigned long lastMeasurementTime=1,bootTime=0;
+  bool hasMeasured=false;
   static const unsigned long FALLBACK_INTERVAL_MS=21600000;
   int buildEffectiveSlots(uint16_t* s,int){s[0]=720; return 1;}
   void loop();

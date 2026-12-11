@@ -5,6 +5,8 @@ extern bool isAbortRequested();
 #include "measurement.h"
 #include "motors.h"
 #include "config_store.h"
+#include "owner_queue.h"
+#include "evidence_policy.h"
 #include "wifi_manager.h"
 #include "mqtt_manager.h"
 #include "scheduler.h"
@@ -34,6 +36,7 @@ extern float getCurrentMeasurementTemperatureC();
 extern char deviceName[];
 extern char MQmespH[];
 extern void requestAbort();
+extern void publishError(const char* errorMessage);
 extern volatile uint32_t heapMin;
 extern char lastCrashInfo[];
 
@@ -164,19 +167,26 @@ static float cachedKH = 0;
 static float cachedLastStartPH = 0;
 static float cachedHClVol = 0;
 static float cachedFallbackTemp = 23;
-static uint32_t acceptedKHTs = 0, samplePHTs = 0;
+static uint32_t acceptedKHTs = 0, samplePHTs = 0, chamberPHTs = 0;
+static ObservationState observations;
+static uint32_t curveRunId = 0;
+Observation getAcceptedObservation() { return observations.accepted; }
+void recordChamberPHTimestamp() { if (isfinite(pH)) chamberPHTs=(uint32_t)time(nullptr); }
 
 void initBroadcastCache() {
   cachedKH = configStore.getLastKH();
   cachedLastStartPH = configStore.getLastStartPH();
   cachedHClVol = configStore.getHClVolume();
   cachedFallbackTemp = configStore.getMeasTempC();
-  uint32_t ts[1]; float values[1];
-  if (getRecentKHValuesWithTime(ts, values, 1) > 0) acceptedKHTs = ts[0];
+  observations.accepted=configStore.getObservation(true);
+  observations.latest=configStore.getObservation(false);
+  acceptedKHTs=observations.accepted.completedTimestamp;
+  samplePHTs=observations.accepted.sampleTimestamp;
+  // Legacy values remain visible, with unknown acquisition time rather than inferred freshness.
 }
-void updateCachedKH(float kh) { cachedKH = kh; acceptedKHTs = (uint32_t)time(nullptr); }
+void updateCachedKH(float kh, uint32_t completedAt) { cachedKH = kh; acceptedKHTs = completedAt; }
 void updateCachedLastStartPH(float sph) { cachedLastStartPH = sph; }
-void recordSamplePHTimestamp() { samplePHTs = (uint32_t)time(nullptr); }
+void recordSamplePHTimestamp(uint32_t acquiredAt) { samplePHTs = acquiredAt; }
 void updateCachedHClVol(float vol) { cachedHClVol = vol; }
 
 // Last measurement result (for diagnostics download)
@@ -184,10 +194,26 @@ static KHResult lastKHResult = {};
 static bool hasLastKHResult = false;
 static uint32_t lastMeasTimestamp = 0;
 
+static Observation observationFrom(const KHResult& r) {
+  Observation o; o.runId=r.runId; o.sampleTimestamp=r.sampleTimestamp; o.completedTimestamp=r.completedTimestamp;
+  o.kh=r.khValue; o.samplePH=r.startPH; o.temperature=r.measurementTemp;
+  o.flags=(r.rawRun?Observation::Raw:0)|(r.suspect?Observation::Flagged:0)|(r.hardwareFault?Observation::HardwareFault:0)|(r.temperatureFromSensor?Observation::SensorTemperature:0);
+  return o;
+}
 void storeLastKHResult(const KHResult& r) {
   lastKHResult = r;
   hasLastKHResult = true;
-  lastMeasTimestamp = (uint32_t)time(nullptr);
+  lastMeasTimestamp = r.completedTimestamp;
+  observations.recordAttempt(observationFrom(r));
+  if (!configStore.saveObservation(observations.latest,false)) {markEvidenceStorageFault();publishError("Latest attempt could not be persisted");}
+}
+void acceptKHObservation(const KHResult& r) {
+  Observation o=observationFrom(r);
+  if (!observations.accept(o)) return;
+  if (!configStore.saveObservation(o,true)) {markEvidenceStorageFault();publishError("Accepted observation could not be persisted");}
+  updateCachedKH(o.kh,o.completedTimestamp);
+  updateCachedLastStartPH(o.samplePH);
+  recordSamplePHTimestamp(o.sampleTimestamp);
 }
 
 // Analysis data points (pH < 5.0 subset used for Gran/interpolation)
@@ -268,6 +294,7 @@ static void sendMesData(AsyncWebSocketClient* client) {
 
     JsonDocument doc;
     doc["type"] = "mesData";
+    doc["runId"] = curveRunId;
     doc["chunk"] = c;
     doc["total"] = totalChunks;
     JsonArray dataArr = doc["data"].to<JsonArray>();
@@ -293,6 +320,7 @@ static void sendGranData(AsyncWebSocketClient* client) {
 
   JsonDocument doc;
   doc["type"] = "granData";
+  doc["curveRunId"]=curveRunId;
   doc["r2"] = granBufR2;
   doc["eqML"] = granBufEqML;
   doc["used"] = granBufUsed;
@@ -325,6 +353,44 @@ static void sendGranData(AsyncWebSocketClient* client) {
   if (written > 0) client->text(buf);
 }
 
+// Backup holds both operation and fault-journal leases through filesystem upload.
+static std::atomic<uint32_t> backupToken{0},backupStarted{0};
+bool isBackupLeaseActive(){return backupToken.load()!=0;}
+static bool uploadAuthenticated(AsyncWebServerRequest* request);
+static void serviceBackupLease() {
+  if(backupToken.load() && (uint32_t)(millis()-backupStarted.load())>=600000UL) {
+    if(backupToken.exchange(0)){unlockFaultFiles();endConfigMutation();}
+  }
+}
+struct WebMessage { uint32_t clientId; uint16_t length; char bytes[768]; };
+static OwnerQueue<WebMessage,8> webMessages;
+static void enqueueWebMessage(AsyncWebSocketClient* client, void* arg, uint8_t* data, size_t len) {
+  auto* frame=static_cast<AwsFrameInfo*>(arg);
+  if (!frame->final || frame->index || frame->len!=len || frame->opcode!=WS_TEXT || len>=sizeof(WebMessage::bytes)) { client->close(); return; }
+  JsonDocument doc;
+  if (deserializeJson(doc,data,len)) return;
+  if (!strcmp(doc["type"] | "","cmd") && !strcmp(doc["cmd"] | "","abort")) { requestAbort(); return; }
+  const char* type=doc["type"]|"";
+  if(isDeviceBusy() && (!strcmp(type,"cmd") || !strcmp(type,"config") || !strcmp(type,"schedule"))) {
+    JsonDocument reply;reply["type"]=!strcmp(type,"config")?"configResult":!strcmp(type,"schedule")?"scheduleResult":"error";
+    reply["requestId"]=doc["requestId"]|0U;reply["key"]=doc["key"]|"";reply["ok"]=false;
+    reply["reason"]="Device busy; request was not queued.";reply["text"]="Device busy; request was not queued.";
+    String payload;serializeJson(reply,payload);client->text(payload);return;
+  }
+  WebMessage message{}; message.clientId=client->id(); message.length=len;
+  memcpy(message.bytes,data,len);
+  if (!webMessages.push(message)) client->close(); // Reconnect makes an unacknowledged write explicit.
+}
+static void serviceWebMessages() {
+  WebMessage message;
+  while (webMessages.pop(message)) {
+    auto* client=ws.client(message.clientId);
+    if (!client || client->status()!=WS_CONNECTED) continue;
+    AwsFrameInfo frame{}; frame.final=true; frame.len=message.length; frame.opcode=WS_TEXT;
+    handleWebSocketMessage(client,&frame,reinterpret_cast<uint8_t*>(message.bytes),message.length);
+  }
+}
+
 void onWebSocketEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
                       AwsEventType type, void* arg, uint8_t* data, size_t len) {
   switch (type) {
@@ -345,7 +411,7 @@ void onWebSocketEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
     case WS_EVT_DISCONNECT:
       break;
     case WS_EVT_DATA:
-      handleWebSocketMessage(client, arg, data, len);
+      enqueueWebMessage(client, arg, data, len);
       break;
     case WS_EVT_PONG:
     case WS_EVT_ERROR:
@@ -477,6 +543,8 @@ static void processHistoryRequest(const PendingHistoryReq& req) {
 // Called from loop() on Core 1 only — sends initial state to newly connected WebSocket clients
 // and processes deferred broadcastState requests from config handlers.
 void handlePendingWSClient() {
+  serviceBackupLease();
+  serviceWebMessages();
   while (pendingWSTail.load(std::memory_order_relaxed) != pendingWSHead.load(std::memory_order_acquire)) {
     unsigned tail = pendingWSTail.load(std::memory_order_relaxed);
     uint32_t id = pendingWSClients[tail];
@@ -514,6 +582,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       const bool config = strcmp(type,"config")==0;
       reply["type"] = config ? "configResult" : "scheduleResult";
       reply["requestId"] = doc["requestId"] | 0U;
+      if (ok && !configStore.writesSucceeded()) { ok=false; reason="Storage write failed; settings were not fully saved. Reload and retry."; }
       reply["ok"] = ok;
       reply["reason"] = reason;
       const char* key = doc["key"] | "";
@@ -531,6 +600,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       return;
     }
 
+    if (mutation) configStore.beginWriteCheck();
     if (strcmp(type, "cmd") == 0) {
       const char* cmd = doc["cmd"];
       if (cmd) executeCommand(cmd);
@@ -625,7 +695,7 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
       }
       else if (strcmp(key, "correction_factor") == 0 && value >= 0.5f && value <= 2.0f) configStore.setCorrectionFactor(value);
       else if (strcmp(key, "hcl_molarity") == 0 && value > 0 && value <= 1) configStore.setHClMolarity(value);
-      else if (strcmp(key, "hcl_volume") == 0 && value >= 0) { configStore.setHClVolume(value); cachedHClVol = value; }
+      else if (strcmp(key, "hcl_volume") == 0 && value >= 0) { configStore.setHClVolume(value); cachedHClVol = configStore.getHClVolume(); }
       else if (strcmp(key, "cal_drops") == 0) saved = false; // unit count belongs to the staged replay
       else if (strcmp(key, "fast_ph") == 0 && value >= GRAN_REGION_PH && value <= 7.0f) configStore.setFastTitrationPH(value);
       else if (strcmp(key, "endpoint_method") == 0) configStore.setEndpointMethod((uint8_t)value);
@@ -728,35 +798,16 @@ static void handleWebSocketMessage(AsyncWebSocketClient* client, void* arg, uint
         for(JsonVariant t:doc["slots"].as<JsonArray>()) valid=valid && t.is<int>() && t.as<int>()>=0 && t.as<int>()<=1439;
       }
       if(!valid){mutationResult(false,"Invalid schedule; choose valid times and interval.");return;}
-      // Schedule mode (0=custom, 1=interval, 2=never)
-      if (doc["mode"].is<JsonVariant>()) {
-        configStore.setScheduleMode(doc["mode"].as<uint8_t>());
-        scheduler.resetDailyFlags();
+      auto schedule=configStore.getScheduleConfig();
+      if(!doc["mode"].isNull())schedule.mode=doc["mode"].as<uint8_t>();
+      if(!doc["intervalHours"].isNull())schedule.interval=doc["intervalHours"].as<uint8_t>();
+      if(!doc["anchorTime"].isNull())schedule.anchor=doc["anchorTime"].as<uint16_t>();
+      if(!doc["slots"].isNull()) {
+        schedule.count=doc["slots"].size();
+        for(uint8_t i=0;i<schedule.count;++i)schedule.slots[i]=doc["slots"][i].as<uint16_t>();
       }
-      if (doc["intervalHours"].is<JsonVariant>()) {
-        if (configStore.setIntervalHours(doc["intervalHours"].as<uint8_t>())) {
-          scheduler.resetDailyFlags();
-        } else {
-          addLogEntry('m', "Invalid interval hours value");
-          stateDirty.store(true, std::memory_order_release);
-        }
-      }
-      if (doc["anchorTime"].is<JsonVariant>()) {
-        configStore.setAnchorTime(doc["anchorTime"].as<uint16_t>());
-        scheduler.resetDailyFlags();
-      }
-      // Custom mode slots
-      JsonArray slots = doc["slots"];
-      if (slots) {
-        uint8_t count = min((size_t)slots.size(), (size_t)8);
-        configStore.setScheduleCount(count);
-        for (uint8_t i = 0; i < count; i++) {
-          int t = slots[i].as<int>();
-          if (t < 0) t = 0;
-          if (t > 1439) t = 1439;
-          configStore.setScheduleTime(i, (uint16_t)t);
-        }
-      }
+      if(!configStore.saveScheduleConfig(schedule)){mutationResult(false,"Schedule could not be saved.");return;}
+      scheduler.resetDailyFlags();
       publishAllConfigStates();
       stateDirty.store(true, std::memory_order_release);
       mutationResult(true);
@@ -989,7 +1040,8 @@ void executeCommand(const char* cmd) {
   stateDirty.store(true, std::memory_order_release);
 }
 
-void broadcastTitrationStart() {
+void broadcastTitrationStart(uint32_t runId) {
+  curveRunId=runId;
   mesCount = 0;
   granBufCount = 0;
   granBufR2=granBufEqML=granBufWinLowML=granBufWinHighML=granBufSlopeML=granBufIntercept=0;
@@ -1007,22 +1059,29 @@ void broadcastState() {
   doc["busy"] = isDeviceBusy();
   doc["operation"] = currentUIOperation();
   doc["khTs"] = acceptedKHTs; doc["samplePhTs"] = samplePHTs;
-  if (hasLastKHResult) {
+  const auto& latest=observations.latest;
+  if (latest.runId) {
     JsonObject a=doc["latestAttempt"].to<JsonObject>();
-    a["ts"]=lastMeasTimestamp;
-    if (isfinite(lastKHResult.khValue)) a["value"]=lastKHResult.khValue;
-    a["status"]=(!isfinite(lastKHResult.khValue) || lastKHResult.hardwareFault) ? "failed" : lastKHResult.suspect ? "flagged" : lastKHResult.rawRun ? "raw" : "accepted";
-    a["reason"]=lastKHResult.hardwareFault ? "Hardware fault" : lastKHResult.suspect ? "Control value unchanged" : lastKHResult.rawRun ? "Control value unchanged" : "";
+    a["runId"]=latest.runId; a["ts"]=latest.completedTimestamp;
+    if (isfinite(latest.kh)) a["value"]=latest.kh;
+    a["status"]=observations.accepted.runId==latest.runId ? "accepted" : !isfinite(latest.kh) || (latest.flags&Observation::HardwareFault) ? "failed" : latest.flags&Observation::Raw ? "raw" : "flagged";
+    a["reason"]=latest.flags&Observation::HardwareFault ? "Hardware fault" : observations.accepted.runId!=latest.runId ? "Control value unchanged; see selected result" : "";
   }
-  doc["runId"] = lastKHResult.runId;
-  doc["rawRun"] = lastKHResult.rawRun;
+  doc["runId"]=latest.runId;
+  doc["rawRun"]=bool(latest.flags&Observation::Raw);
+  doc["acceptedRunId"]=observations.accepted.runId;
+  doc["curveRunId"]=curveRunId;
+  doc["chamberPhTs"]=chamberPHTs;
+  doc["measurementStale"]=observations.stale((uint32_t)time(nullptr),scheduler.freshnessLimitSeconds());
+  doc["phSensorReady"]=isPHAcquisitionReady();
+  doc["activePhSensor"]=getActivePHSensor();
   doc["deviceName"] = deviceName;
   doc["fwVersion"] = FW_VERSION;
   doc["ph"] = pH;
   doc["startPh"] = startPH;
   doc["units"] = units.load();
-  doc["kh"] = configStore.getLastKH();
-  doc["lastStartPh"] = configStore.getLastStartPH();
+  doc["kh"] = cachedKH;
+  doc["lastStartPh"] = cachedLastStartPH;
   doc["hclVol"] = configStore.getHClVolume();
   doc["rssi"] = wifiManager.getRSSI();
   doc["uptime"] = millis() / 1000;
@@ -1042,6 +1101,7 @@ void broadcastState() {
   cachedFallbackTemp=configStore.getMeasTempC();
   doc["temperature_fallback_c"]=cachedFallbackTemp;
   auto recovery=copyRecoveryStatus();
+  doc["storage_fault"]=recovery.storageFault;
   doc["motor_fault"]=recovery.motorFault;doc["recovery_active"]=recovery.recovering;
   doc["last_fault"]=recovery.lastError;doc["measurement_failed"]=recovery.measurementFailed;
   doc["lastCrash"]=lastCrashInfo;
@@ -1052,6 +1112,8 @@ void broadcastState() {
   doc["measPhase"] = currentMeasPhase.load();
 
   // KH trend slope (dKH/day) and regression parameters for client trend line
+  doc["khSlope"]=nullptr;doc["khIntercept"]=nullptr;doc["slopeCI"]=nullptr;
+  doc["khSlopeT0"]=cachedSlopeT0;doc["slopeNPts"]=cachedSlopeNPts;
   if (!isnan(cachedKHSlope)) {
     doc["khSlope"] = serialized(String(cachedKHSlope, 4));
     doc["khIntercept"] = serialized(String(cachedKHIntercept, 3));
@@ -1061,6 +1123,7 @@ void broadcastState() {
   }
 
   // Prediction curve for chart forecast visualization
+  doc["predCurve"].to<JsonArray>();
   if (predCurveCount > 0) {
     JsonArray pc = doc["predCurve"].to<JsonArray>();
     for (int i = 0; i < predCurveCount; i++) {
@@ -1069,6 +1132,7 @@ void broadcastState() {
       pt.add(serialized(String(predCurveKH[i], 2)));
     }
   }
+  doc["predPoints"].to<JsonArray>();
   if (predPointCount > 0) {
     JsonArray pp = doc["predPoints"].to<JsonArray>();
     for (int i = 0; i < predPointCount; i++) {
@@ -1370,6 +1434,7 @@ void broadcastGranData(float r2, float eqML, bool usedGran,
 
   JsonDocument doc;
   doc["type"] = "granData";
+  doc["curveRunId"]=curveRunId;
   doc["r2"] = r2;
   doc["eqML"] = eqML;
   doc["used"] = usedGran;
@@ -1403,10 +1468,35 @@ void broadcastGranData(float r2, float eqML, bool usedGran,
   if (written > 0) safeTextAll(buf, written);
 }
 
+// Preserve earlier evidence; stop explicitly instead of filling the filesystem.
+bool appendEvidenceLine(const char* path,const char* line) {
+  const size_t length=strlen(line);
+  File old=LittleFS.open(path,"r"); const size_t before=old?old.size():0;
+  bool complete=true;
+  if(before){old.seek(before-1);complete=old.read()=='\n';}
+  old.close();
+  if(!complete || !evidenceCanAppend(before,length,LittleFS.totalBytes()-LittleFS.usedBytes())) {
+    markEvidenceStorageFault();publishError("History storage full or incomplete; export and archive evidence before continuing logging");return false;
+  }
+  File f=LittleFS.open(path,"a");
+  if(!f){markEvidenceStorageFault();publishError("Could not open history for saving");return false;}
+  const size_t written=f.print(line); f.flush(); const size_t after=f.size(); f.close();
+  if(!evidenceWriteComplete(before,length,written,after)) {
+    markEvidenceStorageFault();publishError("History write incomplete; previous evidence retained");return false;
+  }
+  return true;
+}
+
 // LittleFS rename replaces the destination atomically. Never unlink the original first.
 static void pruneHistoryFile(const char* filename, uint32_t cutoff) {
   File source = LittleFS.open(filename, "r");
   if (!source) return;
+  // Retained files are chronological: do not rewrite flash if nothing has expired.
+  String first=source.readStringUntil('\n');
+  int comma=first.indexOf(',');
+  if(comma<0 || (uint32_t)first.substring(0,comma).toInt()>=cutoff){source.close();return;}
+  source.seek(0);
+  if(LittleFS.totalBytes()-LittleFS.usedBytes()<source.size()+EVIDENCE_RESERVE){source.close();markEvidenceStorageFault();return;}
   String temporary = String(filename) + ".tmp";
   File target = LittleFS.open(temporary, "w");
   if (!target) { source.close(); return; }
@@ -1451,19 +1541,8 @@ void appendHistory(const char* sensor, float value, uint32_t ts) {
     return;
   }
 
-  File f = LittleFS.open(filename, "a");
-  if (f) {
-    size_t written = f.printf("%u,%.2f\n", ts, value);
-    f.close();
-    if (written == 0) {
-      // Disk full or other write error — flag so we know a data point was lost
-      char errBuf[80];
-      snprintf(errBuf, sizeof(errBuf), "Warning: history write failed for %s — disk full?", sensor);
-      publishError(errBuf);
-    }
-  } else {
-    Serial.printf("Warning: failed to append to %s\n", filename);
-  }
+  char line[64];snprintf(line,sizeof(line),"%u,%.2f\n",ts,value);
+  appendEvidenceLine(filename,line);
 }
 
 void appendGranHistory(float r2, float eqML, float endpointPH, bool usedGran, float confidence, float khGran, float khEndpoint, float probeNoiseMv, int phReversals, float dropUL, float titrationRPM, float khCI, uint32_t ts, float startPH, float acidEff, float winLow, float winHigh, float slopeRatio) {
@@ -1484,23 +1563,15 @@ void appendGranHistory(float r2, float eqML, float endpointPH, bool usedGran, fl
   if (ts < MIN_VALID_EPOCH) return;  // NTP not synced
 
   setFSCrashHint("appendGran");
-  File f = LittleFS.open(filename, "a");
-  if (f) {
-    // Columns 16/17 (winLow/winHigh): the pH window the adaptive Gran selection
-    // chose — needed to monitor window-selection jitter across runs.
-    // Column 18: Gran slope / HCl molarity, a relative diagnostic;
-    // it does not independently identify acid-delivery or hardware faults.
-    f.printf("%u,%.5f,%.3f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%.1f,%.1f,%.3f,%.2f,%.1f,%.2f,%.2f,%.3f\n", ts, r2, eqML, endpointPH, usedGran ? 1 : 0, confidence,
+  char line[512];
+    snprintf(line,sizeof(line),"%u,%.5f,%.3f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%d,%.1f,%.1f,%.3f,%.2f,%.1f,%.2f,%.2f,%.3f\n", ts, r2, eqML, endpointPH, usedGran ? 1 : 0, confidence,
              isnan(khGran) ? 0.0f : khGran, isnan(khEndpoint) ? 0.0f : khEndpoint,
              isnan(probeNoiseMv) ? 0.0f : probeNoiseMv, phReversals, dropUL, titrationRPM,
              isnan(khCI) ? 0.0f : khCI,
              isnan(startPH) ? 0.0f : startPH,
              isnan(acidEff) ? 0.0f : acidEff,
              winLow, winHigh, slopeRatio);
-    f.close();
-  } else {
-    Serial.println("Warning: failed to append to gran.csv");
-  }
+  appendEvidenceLine(filename,line);
   clearFSCrashHint();
 }
 
@@ -1523,13 +1594,14 @@ void saveTitrationProgram(const TitrationStep* steps, int len) {
   size_t n = titrationProgramSerialize(buf, cap, steps, len, (uint32_t)time(nullptr));
   if (n == 0) { free(buf); Serial.println("Warning: titration program serialize failed"); return; }
   setFSCrashHint("saveTitrProg");
-  File f = LittleFS.open("/history/last_titration.prog", "w");
-  if (f) {
-    if (f.write(buf, n) != n) Serial.println("Warning: short write of titration program");
-    f.close();
-  } else {
-    Serial.println("Warning: failed to open last_titration.prog for write");
+  const char* temporary="/history/last_titration.prog.tmp";
+  bool ok=false;
+  if(LittleFS.totalBytes()-LittleFS.usedBytes()>=n+EVIDENCE_RESERVE) {
+    File f=LittleFS.open(temporary,"w");
+    if(f){ok=f.write(buf,n)==n;f.flush();ok=ok&&f.size()==n;f.close();}
+    if(ok)ok=LittleFS.rename(temporary,"/history/last_titration.prog");
   }
+  if(!ok){LittleFS.remove(temporary);markEvidenceStorageFault();publishError("Could not save titration program; previous program retained");}
   clearFSCrashHint();
   free(buf);
 }
@@ -1564,12 +1636,9 @@ void appendPrecisionHistory(uint32_t ts, int n, float mean, float sd, float vmin
 
   if (ts < MIN_VALID_EPOCH) return;
 
-  File f = LittleFS.open(filename, "a");
-  if (f) {
-    // Cols 8/9: linearly-detrended SD (tank drift removed) + trend in dKH/h
-    f.printf("%u,%d,%.2f,%.3f,%.2f,%.2f,%lu,%.3f,%.3f\n", ts, n, mean, sd, vmin, vmax, elapsedSec, sdDetrended, trendPerHour);
-    f.close();
-  }
+  char line[256];
+    snprintf(line,sizeof(line),"%u,%d,%.2f,%.3f,%.2f,%.2f,%lu,%.3f,%.3f\n", ts, n, mean, sd, vmin, vmax, elapsedSec, sdDetrended, trendPerHour);
+  appendEvidenceLine(filename,line);
 }
 
 int getRecentKHValues(float* outValues, int maxCount) {
@@ -1649,6 +1718,7 @@ int getRecentKHValuesWithTime(uint32_t* outTimestamps, float* outValues, int max
 // Compute KH trend slope (dKH/day) from configurable lookback window using OLS on all raw points.
 // Returns NAN if insufficient data (< 3 points).
 float computeKHSlope() {
+  cachedKHSlope=NAN;cachedKHIntercept=NAN;cachedSlopeCI=NAN;cachedSlopeT0=0;cachedSlopeNPts=0;
   const char* filename = "/history/kh.csv";
   if (!LittleFS.exists(filename)) return NAN;
 
@@ -1665,7 +1735,7 @@ float computeKHSlope() {
 
   File f = LittleFS.open(filename, "r");
   if (!f) return NAN;
-  while (f.available() && n < MAX_PTS) {
+  while (f.available()) {
     String line = f.readStringUntil('\n');
     yield();
     if (line.length() == 0) continue;
@@ -1673,7 +1743,8 @@ float computeKHSlope() {
     if (comma < 0) continue;
     uint32_t t = line.substring(0, comma).toInt();
     float v = line.substring(comma + 1).toFloat();
-    if (t >= cutoff && v > 0) {
+    if (t >= cutoff && t <= now && isfinite(v) && v > 0 && v <= 12) {
+      if(n==MAX_PTS){memmove(ts,ts+1,(MAX_PTS-1)*sizeof(*ts));memmove(kh,kh+1,(MAX_PTS-1)*sizeof(*kh));--n;}
       ts[n] = t;
       kh[n] = v;
       n++;
@@ -1785,7 +1856,7 @@ void computePredictionCurve() {
 
   File f = LittleFS.open(filename, "r");
   if (!f) return;
-  while (f.available() && n < MAX_PTS) {
+  while (f.available()) {
     String line = f.readStringUntil('\n');
     yield();
     if (line.length() == 0) continue;
@@ -1793,7 +1864,8 @@ void computePredictionCurve() {
     if (comma < 0) continue;
     uint32_t t = line.substring(0, comma).toInt();
     float v = line.substring(comma + 1).toFloat();
-    if (t >= cutoff && v > 0) {
+    if (t >= cutoff && t <= now && isfinite(v) && v > 0 && v <= 12) {
+      if(n==MAX_PTS){memmove(ts,ts+1,(MAX_PTS-1)*sizeof(*ts));memmove(kh,kh+1,(MAX_PTS-1)*sizeof(*kh));--n;}
       ts[n] = t; kh[n] = v; n++;
     }
   }
@@ -1910,7 +1982,41 @@ void setupWebServer() {
     AsyncResponseStream* response=request->beginResponseStream("application/json");serializeJson(doc,*response);request->send(response);
   });
 
+  server.on("/api/backup/begin",HTTP_POST,[](AsyncWebServerRequest* request){
+    if(!uploadAuthenticated(request)){request->requestAuthentication();return;}
+    if(!isFaultStoreReady()){request->send(503);return;}
+    if(!tryBeginConfigMutation()){request->send(409);return;}
+    if(!tryLockFaultFiles()){endConfigMutation();request->send(409);return;}
+    uint32_t token=esp_random();if(!token)token=1;
+    backupStarted.store(millis());backupToken.store(token);
+    JsonDocument doc;doc["schema"]=2;doc["token"]=token;doc["leaseSeconds"]=600;
+    auto files=doc["files"].to<JsonArray>();
+    const char* paths[]={"/history/kh.csv","/history/ph.csv","/history/gran.csv","/history/precision.csv","/history/last_titration.prog","/history/attempts.csv","/history/attempt_sources.csv","/diagnostics/faults-a.bin","/diagnostics/faults-b.bin"};
+    for(auto path:paths){File f=LittleFS.open(path,"r");if(f){auto entry=files.add<JsonObject>();entry["path"]=path;entry["size"]=f.size();f.close();}}
+    AsyncResponseStream* response=request->beginResponseStream("application/json");serializeJson(doc,*response);request->send(response);
+  });
+  server.on("/api/backup/renew",HTTP_POST,[](AsyncWebServerRequest* request){
+    if(!uploadAuthenticated(request)){request->requestAuthentication();return;}
+    serviceBackupLease();
+    const uint32_t token=request->hasHeader("X-Backup-Token")?strtoul(request->header("X-Backup-Token").c_str(),nullptr,10):0;
+    if(!token || backupToken.load()!=token){request->send(409);return;}
+    backupStarted.store(millis());request->send(200,"application/json","{\"ok\":true}");
+  });
+  server.on("/api/backup/end",HTTP_POST,[](AsyncWebServerRequest* request){
+    if(!uploadAuthenticated(request)){request->requestAuthentication();return;}
+    const uint32_t token=request->hasHeader("X-Backup-Token")?strtoul(request->header("X-Backup-Token").c_str(),nullptr,10):0;
+    if(!token || backupToken.load()!=token){request->send(409);return;}
+    if(backupToken.exchange(0)){unlockFaultFiles();endConfigMutation();}request->send(200);
+  });
+
   // WebSocket handler
+  ws.handleHandshake([](AsyncWebServerRequest* request) {
+    // Browsers always send Origin. Non-browser LAN clients may omit it.
+    if(!request->hasHeader("Origin"))return true;
+    const String origin=request->header("Origin");
+    const String host=request->host();
+    return origin==String("http://")+host || origin==String("https://")+host;
+  });
   ws.onEvent(onWebSocketEvent);
   server.addHandler(&ws);
 
@@ -2632,6 +2738,7 @@ void setupAPWebServer() {
           request->send(400, "application/json", "{\"ok\":false,\"error\":\"SSID required\"}");
           return;
         }
+        configStore.beginWriteCheck();
         configStore.setWifiCredentials(ssid, password);
 
         // MQTT config (optional)
@@ -2641,6 +2748,7 @@ void setupAPWebServer() {
         const char* mqttPass = doc["mqtt_pass"] | "";
         configStore.setMqttConfig(mqttSrv, mqttPort, mqttUser, mqttPass);
 
+        if(!configStore.writesSucceeded()){request->send(507,"application/json","{\"ok\":false,\"error\":\"Settings could not be saved\"}");return;}
         request->send(200, "application/json", "{\"ok\":true}");
         Serial.println("WiFi credentials saved. Restarting...");
         delay(1000);

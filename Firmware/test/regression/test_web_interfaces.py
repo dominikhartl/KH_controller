@@ -51,6 +51,7 @@ struct Request {
 struct ConfigMutationGuard { explicit operator bool() const {return true;} };
 int saved=0;
 struct Config {
+  void beginWriteCheck() {} bool writesSucceeded(){return true;}
   void setWifiCredentials(const char* ssid,const char*) {assert(!strcmp(ssid,"Fixture"));saved++;}
   void setMqttConfig(const char*,int,const char*,const char*) {}
   void getMqttServer(char* out,size_t n) {snprintf(out,n,"broker\\host");}
@@ -215,6 +216,8 @@ using AsyncWebSocketClient=Client;
 Client clients[]={{0},{1},{2}};
 struct WS {Client* client(uint32_t id){return &clients[id];}} ws;
 std::vector<uint32_t> logs;
+void serviceBackupLease() {}
+void serviceWebMessages() {}
 void broadcastState() {}
 void sendMesData(Client*) {}
 void sendGranData(Client*) {}

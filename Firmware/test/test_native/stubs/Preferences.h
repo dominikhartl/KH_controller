@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <string>
 
 class Preferences {
 public:
@@ -15,6 +16,8 @@ public:
   float getFloat(const char*, float def = 0) { return def; }
   size_t putFloat(const char*, float) { return 4; }
   int32_t getInt(const char*, int32_t def = 0) { return def; }
+  size_t putUInt(const char*, uint32_t) { return 4; }
+  std::string getString(const char*,const char* def) { return def; }
   size_t putInt(const char*, int32_t) { return 4; }
   uint8_t getUChar(const char*, uint8_t def = 0) { return def; }
   size_t putUChar(const char*, uint8_t) { return 1; }

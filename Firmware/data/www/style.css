@@ -600,3 +600,6 @@ button:disabled,input:disabled,select:disabled{opacity:.5;cursor:not-allowed}
 .lb-fill{display:block}
 
 header h1{white-space:normal;overflow-wrap:anywhere}
+
+/* Operational instructions and retained-data status must remain legible on mobile. */
+.cfg-hint,.history-explanation,.mc-sub { font-size: 13px; line-height: 1.45; }

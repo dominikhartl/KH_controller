@@ -43,4 +43,11 @@ void sortFloats(float* p,int n){sort(p,p+n);}
 '''+extract('readADCTrimmed(int')+'''
 int main(){assert(isnan(readADCTrimmed(16,0)));reads=0;good=12;assert(readADCTrimmed(16,0)==1500);cancelled=true;reads=0;good=16;assert(isnan(readADCTrimmed(16,0)));}
 ''')
+ def test_missing_external_sensor_is_unavailable(self):
+  run(PREFIX+"""
+const int PH_SENSOR_INTERNAL=1;int selectedPHSensor=3;
+bool ezo=false,ads=false;bool ezoActive(){return ezo;}bool adsActive(){return ads;}
+"""+extract('bool isPHAcquisitionReady()')+"""
+int main(){assert(!isPHAcquisitionReady());selectedPHSensor=2;assert(!isPHAcquisitionReady());selectedPHSensor=0;assert(!isPHAcquisitionReady());selectedPHSensor=1;assert(isPHAcquisitionReady());selectedPHSensor=3;ezo=true;assert(isPHAcquisitionReady());}
+""")
 if __name__=='__main__':unittest.main()

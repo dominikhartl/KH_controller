@@ -5,6 +5,8 @@ class HATests(unittest.TestCase):
  def test_monitoring_payload(self):
   code=r'''
 #include "monitoring_payload.h"
+#include "observation_state.h"
+#include <ctime>
 #include <cassert>
 #include <cstring>
 int main(){
@@ -33,6 +35,8 @@ int main(){
   body=source[source.index('void publishRecoveryMonitoring(bool force)'):]
   code=r'''
 #include "monitoring_payload.h"
+#include "observation_state.h"
+#include <ctime>
 #include <cassert>
 #include <vector>
 #include <string>
@@ -43,6 +47,9 @@ RecoveryStatus copyRecoveryStatus(){return status;}TemperatureSnapshot copyTempe
 struct Config{float getMeasTempC(){return 23;}int getDriverMode(bool){return 1;}}configStore;
 struct Packet{std::string topic,payload;bool retained;};
 struct MQTT{bool online=true,ok=true;std::vector<Packet> packets;bool isConnected(){return online;}bool publish(const char* t,const char* p,bool r){packets.push_back({t,p,r});return ok;}}mqttManager;
+Observation getAcceptedObservation(){Observation o;o.kh=8;o.completedTimestamp=time(nullptr);return o;}
+bool isPHAcquisitionReady(){return true;}const char* getActivePHSensor(){return "ADS1115";}
+struct {uint32_t freshnessLimitSeconds(){return 86400;}}scheduler;
 char deviceName[]="KHpro",topicRecovery[]="KHpro/health";
 '''+body+r'''
 int main(){
@@ -56,7 +63,7 @@ int main(){
  status.motorFault=false;clockMs+=1000;publishRecoveryMonitoring(false);JsonDocument doc;deserializeJson(doc,mqttManager.packets[mqttManager.packets.size()-2].payload);assert(doc["problem"]==false);assert(doc["last_error"]=="UART failed");
  memset(status.lastError,'"',sizeof(status.lastError)-1);status.errorSequence=UINT32_MAX;status.lastErrorTimestamp=UINT32_MAX;status.first.code=MotorFaultCode::UartUnavailable;
  n=mqttManager.packets.size();clockMs+=1000;publishRecoveryMonitoring(false);assert(mqttManager.packets.size()==n+2);
- assert(mqttManager.packets[n].payload.size()+strlen(topicRecovery)+7<=1536);
+ assert(mqttManager.packets[n].payload.size()+strlen(topicRecovery)+7<=2048);
 }
 '''
   with tempfile.TemporaryDirectory() as d:

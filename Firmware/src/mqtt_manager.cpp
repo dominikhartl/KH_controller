@@ -36,7 +36,7 @@ void MQTTManager::begin() {
   }
 
   // Retained health includes a bounded error string, including JSON escaping.
-  client.setBufferSize(1536);
+  client.setBufferSize(2048);
   client.setSocketTimeout(2);  // 2s TCP timeout (default 15s can trigger watchdog)
 
   // Build fixed client ID from MAC address

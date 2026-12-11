@@ -276,11 +276,11 @@ The device supports two endpoint detection methods:
 
 ### Gran Analysis (default)
 
-Gran analysis uses a linearization technique to find the titration equivalence point without requiring the pH to actually reach 4.3. The Gran function `F = V_acid × 10^(-pH)` is plotted against acid volume; the x-intercept of the linear regression through these points gives the equivalence volume. This method is more robust to probe drift and provides quality metrics (R², confidence).
+Gran analysis uses a linearization technique to find the titration equivalence point without requiring the pH to actually reach 4.5. The Gran function `F = (V_sample + V_acid) × 10^(-pH)` is plotted against acid volume; the x-intercept of the linear regression through these points gives the equivalence volume. This method is more robust to probe drift and provides quality metrics (R², confidence).
 
 ### Fixed pH Endpoint
 
-Classic approach: interpolate the exact acid volume where pH crosses 4.3 (or configured endpoint pH).
+Classic approach: interpolate the exact acid volume where pH crosses 4.5 (or configured endpoint pH).
 
 ### KH Formula
 
@@ -354,3 +354,62 @@ The firmware supports an optional ADS1115 16-bit external ADC module connected v
 ## License
 
 This project is licensed under the MIT License. See [LICENSE](../LICENSE) for details.
+
+## Review branch: acquisition, evidence and freshness
+
+Accepted KH, its original sample-pH acquisition time and completion time are saved as
+one NVS observation. The latest attempt is retained separately. Manual pH readings
+update the chamber display only. Retry selection remains the usable observation
+closest to the prediction; both attempts remain in the evidence log. This policy
+can prefer the old baseline during a real rapid change, so the UI labels the
+accepted run separately from the latest diagnostic curve. Raw runs never replace
+accepted control values.
+
+An explicitly selected external pH sensor must be available. Auto detection also
+fails closed if neither external sensor is available; select Internal explicitly
+to use the onboard ADC. ADS gain/configuration readback must match the request;
+acquisition requires at least 75% successful readings. Analog calibration stores
+voltage, buffer temperature and time per point. Follow the buffer bottle's values,
+allow temperature to settle, rinse between buffers, and abort to retain the previous
+calibration. The Nernst correction retains the model's assumed pH-7 isopotential.
+Physical accuracy still requires gravimetric pump verification and reference samples.
+
+Home Assistant retains the established entity IDs. New diagnostic entities expose
+accepted/sample timestamps, measurement age, stale KH and pH acquisition faults.
+Connection availability is separate from freshness: a reconnected controller does
+not re-date an old measurement. Freshness allows the largest configured schedule
+gap plus 30 minutes; with no schedule it uses 24 hours. An unknown clock/time is
+stale. Invalid trends publish `None` and appear unknown, rather than retaining an
+obsolete numeric slope. See the [MQTT sensor specification](https://www.home-assistant.io/integrations/sensor.mqtt/).
+
+History writes reserve 32 KiB of free space and cap each CSV at 128 KiB. Existing
+evidence is not deleted to make room: a capacity or short-write fault stops that
+append and raises the storage fault in the UI and HA. Export and archive evidence
+before reclaiming space. KH/pH/Gran keep the existing ten-day retention and
+precision the existing ninety-day retention, avoiding rewrites when no rows expire.
+The storage fault is sticky until reboot so a later successful write cannot hide
+lost evidence. A failed NVS save is reported as failed, not acknowledged as saved.
+
+Filesystem upload now requires firmware supporting the schema-2 backup endpoints.
+Update firmware first without uploading the filesystem when migrating an older
+device. Set `KH_BACKUP_PASSWORD` to the OTA password and, if needed,
+`KH_BACKUP_HOST`. The backup authenticates as `admin`, inventories all retained
+files (including authoritative absence), downloads exact lengths, and holds both
+operation and fault-file leases through the upload. The lease is renewed before
+upload, expires after ten minutes without renewal, and is released on process
+exit/reboot. An expired or missing lease cancels upload. Allow no more than ten
+minutes between the upload precheck and completion.
+
+For matching UI/firmware assets, use a single backed-up filesystem image after the
+firmware update; individual `/api/assets` requests are atomic per file, not a
+multi-file release transaction. Do not mix assets from different commits. Browser
+WebSockets reject a foreign Origin; native LAN clients remain trusted. OTA and
+backup endpoints require the device password. This is not an Internet-facing
+control interface. A reverse proxy must preserve the public Host for Origin checks.
+
+Builds pin ESP32 platform 6.9.0, installed library versions and the EZO commit.
+`KH_WIFI_LEGACY_B=1` preserves the current 802.11b-only mode; set it to `0` in
+`platformio.ini` for normal b/g/n operation. This is a build-time setting.
+Run all host checks with `python3 scripts/check_repository.py`; add `--build` for
+the ESP32 image and `--browser` when Playwright and a permitted browser are available.
+The browser check can use `CHROMIUM_PATH`; `NODE` and `PIO` select executables.

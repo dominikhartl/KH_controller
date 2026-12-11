@@ -1,3 +1,6 @@
+#ifndef KH_WIFI_LEGACY_B
+#define KH_WIFI_LEGACY_B 1
+#endif
 #include "wifi_manager.h"
 #include <ESPmDNS.h>
 #include <esp_wifi.h>
@@ -13,7 +16,7 @@ void WifiManager::begin(const char* ssid, const char* password) {
   WiFi.setSleep(false);  // Disable modem sleep — critical at weak RSSI (-79 dBm)
   WiFi.setTxPower(WIFI_POWER_19_5dBm);  // Max transmit power
   WiFi.setAutoReconnect(true);  // Let ESP-IDF handle transient drops automatically
-  esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B);  // 802.11b only — better range at cost of speed (fine for small JSON payloads)
+  esp_wifi_set_protocol(WIFI_IF_STA, (KH_WIFI_LEGACY_B ? WIFI_PROTOCOL_11B : (WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N)));  // 802.11b only — better range at cost of speed (fine for small JSON payloads)
 
   // Register event handlers for immediate state transitions (faster than polling)
   WiFi.onEvent(onWiFiEvent);
@@ -134,7 +137,7 @@ void WifiManager::loop() {
         WiFi.setSleep(false);
         WiFi.setTxPower(WIFI_POWER_19_5dBm);
         WiFi.setAutoReconnect(true);
-        esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B);
+        esp_wifi_set_protocol(WIFI_IF_STA, (KH_WIFI_LEGACY_B ? WIFI_PROTOCOL_11B : (WIFI_PROTOCOL_11B|WIFI_PROTOCOL_11G|WIFI_PROTOCOL_11N)));
         disconnectedSince = millis();  // Reset watchdog timer
         startConnection();
         break;

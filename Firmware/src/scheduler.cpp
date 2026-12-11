@@ -9,7 +9,9 @@ void Scheduler::begin() {
   // Configure NTP with timezone from config (defaults to CET/CEST for Europe/Zurich)
   const char* tz = configStore.getTimezone();
   configTzTime(tz, "pool.ntp.org", "time.google.com");
-  lastMeasurementTime = millis();
+  bootTime = millis();
+  lastMeasurementTime = 0;
+  hasMeasured = false;
 }
 
 uint8_t Scheduler::computeIntervalSlots(uint16_t* outSlots, uint8_t maxSlots) {
@@ -81,12 +83,12 @@ void Scheduler::loop() {
     uint8_t count = buildEffectiveSlots(slots, 24);
 
     for (uint8_t i = 0; i < count; i++) {
-      // Within a 2-minute window of schedule time, and not yet run today
+      // Within a 30-minute catch-up window of schedule time, and not yet run today
       if (!alreadyRanToday[i] &&
           currentMinutes >= slots[i] &&
-          currentMinutes < slots[i] + 2) {
+          currentMinutes < slots[i] + 30) {
         // Deduplication: skip if last measurement was less than 5 minutes ago
-        if (millis() - lastMeasurementTime < 300000 && lastMeasurementTime > 0) {
+        if (hasMeasured && millis() - lastMeasurementTime < 300000) {
           alreadyRanToday[i] = true;
           Serial.printf("Skipping schedule slot %d — last measurement was <5min ago\n", i);
           continue;
@@ -97,17 +99,29 @@ void Scheduler::loop() {
         if (callback()) {
           alreadyRanToday[i] = true;
           lastMeasurementTime = startedAt;
+          hasMeasured = true;
         }
       }
     }
   } else if (configStore.getScheduleMode() != 2) {
     // Fallback: interval-based (skip if scheduling disabled)
-    if (millis() - lastMeasurementTime >= FALLBACK_INTERVAL_MS) {
+    const unsigned long interval = configStore.getScheduleMode()==1
+        ? (unsigned long)configStore.getIntervalHours()*3600000UL : FALLBACK_INTERVAL_MS;
+    if (millis() - (hasMeasured ? lastMeasurementTime : bootTime) >= interval) {
       Serial.println("Fallback interval measurement triggered");
       const unsigned long startedAt = millis();
-      if (callback()) lastMeasurementTime = startedAt;
+      if (callback()) { lastMeasurementTime = startedAt; hasMeasured=true; }
     }
   }
+}
+
+uint32_t Scheduler::freshnessLimitSeconds() {
+  uint16_t slots[24]; const uint8_t count=buildEffectiveSlots(slots,24);
+  if (!count) return 86400;
+  for (int i=0;i<count;++i) for(int j=i+1;j<count;++j) if(slots[j]<slots[i]) { auto t=slots[i];slots[i]=slots[j];slots[j]=t; }
+  uint16_t gap=1440+slots[0]-slots[count-1];
+  for(int i=1;i<count;++i) if(slots[i]-slots[i-1]>gap)gap=slots[i]-slots[i-1];
+  return (uint32_t)gap*60+1800; // one scheduled gap plus 30 minutes completion grace
 }
 
 bool Scheduler::isTimeSynced() {

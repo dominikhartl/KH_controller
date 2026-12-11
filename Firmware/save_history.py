@@ -121,44 +121,69 @@ def backup_fault_evidence(host, staging):
     return names
 
 
-# Fail closed before modifying assets or constructing a filesystem image.
+# Schema 2 freezes all retained files until upload/reboot. Absence is authoritative.
+BACKUP_PATHS = {"/history/"+n for n in HISTORY_FILES+["attempt_sources.csv"]} | {"/diagnostics/faults-a.bin","/diagnostics/faults-b.bin"}
+_backup_token = None
+
+def backup_request(action):
+    import urllib.request, base64
+    password=os.environ.get("KH_BACKUP_PASSWORD", "")
+    if not password:
+        raise RuntimeError("Filesystem upload cancelled: set KH_BACKUP_PASSWORD to the device OTA password")
+    headers={"Authorization":"Basic "+base64.b64encode(("admin:"+password).encode()).decode()}
+    if _backup_token: headers["X-Backup-Token"]=str(_backup_token)
+    request=urllib.request.Request(f"http://{DEVICE_HOST}/api/backup/{action}",data=b"",headers=headers,method="POST")
+    return urllib.request.urlopen(request,timeout=15)
+
+def renew_backup(source=None,target=None,env=None):
+    with backup_request("renew") as response:
+        if response.status!=200:raise RuntimeError("Filesystem upload cancelled: backup lease expired")
+
+def release_backup():
+    if _backup_token:
+        try:
+            with backup_request("end"): pass
+        except Exception: pass # Device may already have rebooted; lease also expires.
+
 if "uploadfs" in COMMAND_LINE_TARGETS:
     import urllib.request
     print("Backing up ALL retained files before filesystem build...")
-    backup_dir = os.path.join(env.subst("$BUILD_DIR"), "history_backup")
-    os.makedirs(backup_dir, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="kh-backup-") as staging:
-        for name in HISTORY_FILES:
-            url = f"http://{DEVICE_HOST}/history/{name}"
-            try:
-                with urllib.request.urlopen(url, timeout=15) as response:
-                    if response.status != 200:
-                        raise RuntimeError(f"HTTP {response.status}")
-                    data = response.read()
-                with open(os.path.join(staging, name), "wb") as output:
-                    output.write(data)
-            except Exception as error:
-                raise RuntimeError(f"Filesystem upload cancelled: could not preserve {name}: {error}") from error
-        try:
-            diagnostic_names = backup_fault_evidence(DEVICE_HOST, staging)
-        except Exception as error:
-            raise RuntimeError(f"Filesystem upload cancelled: could not preserve fault evidence: {error}") from error
-        os.makedirs(DIAGNOSTICS_DIR, exist_ok=True)
-        for name in ("faults-a.bin", "faults-b.bin"):
-            stale = os.path.join(DIAGNOSTICS_DIR, name)
-            if os.path.exists(stale): os.remove(stale)
-        os.makedirs(DATA_DIR, exist_ok=True)
-        provenance=os.path.join(DATA_DIR,"attempt_sources.csv")
-        if os.path.exists(provenance): os.remove(provenance)
-        for name in diagnostic_names:
-            destination=DATA_DIR if name=="attempt_sources.csv" else DIAGNOSTICS_DIR
-            shutil.copy2(os.path.join(staging,name),os.path.join(destination,name))
-            shutil.copy2(os.path.join(staging,name),os.path.join(backup_dir,name))
-        os.makedirs(DATA_DIR, exist_ok=True)
-        for name in HISTORY_FILES:
-            shutil.copy2(os.path.join(staging, name), os.path.join(backup_dir, name))
-            shutil.copy2(os.path.join(staging, name), os.path.join(DATA_DIR, name))
-            print(f"  Preserved {name}")
+    backup_dir=os.path.join(env.subst("$BUILD_DIR"),"history_backup")
+    os.makedirs(backup_dir,exist_ok=True)
+    try:
+        with backup_request("begin") as response:
+            manifest=json.loads(response.read(8192))
+        entries=manifest.get("files")
+        if manifest.get("schema")!=2 or not isinstance(entries,list) or not manifest.get("token"):
+            raise RuntimeError("Device must support coherent schema-2 backup; update firmware first")
+        _backup_token=manifest["token"]
+        atexit.register(release_backup)
+        names=[entry.get("path") for entry in entries]
+        if len(set(names))!=len(names) or any(name not in BACKUP_PATHS for name in names):
+            raise RuntimeError("Invalid retained-file manifest")
+        with tempfile.TemporaryDirectory(prefix="kh-backup-") as staging:
+            for entry in entries:
+                name=entry["path"];size=entry.get("size")
+                if not isinstance(size,int) or size<0 or size>1024*1024:raise RuntimeError("Invalid retained file size")
+                with urllib.request.urlopen(f"http://{DEVICE_HOST}{name}",timeout=15) as response:
+                    if response.status!=200:raise RuntimeError(f"HTTP {response.status}")
+                    data=response.read(size+1)
+                if len(data)!=size:raise RuntimeError("Retained-file length changed")
+                with open(os.path.join(staging,name.rsplit("/",1)[1]),"wb") as output:output.write(data)
+            renew_backup()
+            # Modify build inputs only after every declared file was downloaded.
+            for directory in (DATA_DIR,DIAGNOSTICS_DIR):
+                if os.path.exists(directory):shutil.rmtree(directory)
+                os.makedirs(directory,exist_ok=True)
+            for name in names:
+                base=name.rsplit("/",1)[1]
+                destination=DATA_DIR if name.startswith("/history/") else DIAGNOSTICS_DIR
+                shutil.copy2(os.path.join(staging,base),os.path.join(destination,base))
+                shutil.copy2(os.path.join(staging,base),os.path.join(backup_dir,base))
+        env.AddPreAction("uploadfs",renew_backup)
+    except Exception as error:
+        release_backup()
+        raise RuntimeError(f"Filesystem upload cancelled: could not preserve retained evidence: {error}") from error
     atexit.register(restore_originals)
     gzip_web_assets()
     img = os.path.join(env.subst("$BUILD_DIR"), "littlefs.bin")

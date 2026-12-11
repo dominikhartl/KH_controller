@@ -84,6 +84,7 @@ float getCurrentMeasurementTemperatureC() { return currentMeasurementTemperature
 // lease as HTTP uploads so commands/config cannot start while flash is written.
 static void serviceOTA() {
 #ifdef KH_OTA_PASSWORD
+  if(isBackupLeaseActive()){ArduinoOTA.handle();return;} // Authenticated upload under the existing backup lease.
   if (operationControl.tryBegin()) {
     OperationLeaseEnd release;
     ArduinoOTA.handle();
@@ -199,15 +200,11 @@ void measureKHWithValidation();
 static void publishKHResult(const KHResult& r, uint32_t completedAt = 0) {
   if (r.rawRun || r.suspect || r.hardwareFault || !isfinite(r.khValue)) return;
   markMeasurementHealthy();
-  storeLastKHResult(r);
+  acceptKHObservation(r);
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.khValue);
     mqttManager.publish(MQkhValue, mqBuf, true); }
   { char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.2f", r.startPH);
     mqttManager.publish(MQstartpH, mqBuf, true); }
-  configStore.setLastKH(r.khValue);
-  configStore.setLastStartPH(r.startPH);
-  updateCachedKH(r.khValue);
-  updateCachedLastStartPH(r.startPH);
   lastConfidence = r.confidence;
   uint32_t ts = completedAt ? completedAt : (uint32_t)time(nullptr);
   appendHistory("kh", r.khValue, ts);
@@ -240,7 +237,7 @@ static void publishKHResult(const KHResult& r, uint32_t completedAt = 0) {
   if (!isnan(slope)) {
     char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.3f", slope);
     mqttManager.publish(MQkhSlope, mqBuf, true);
-  }
+  } else mqttManager.publish(MQkhSlope,"None",true);
 
   // Update web UI with validated result
   broadcastState();
@@ -466,24 +463,21 @@ static void publishDeviationAlert(const KHResult& r, const KHPrediction& pred) {
 
 // Append every completed/failed attempt separately from accepted control values.
 // No pruning here: uploading firmware never replaces measurement history.
-static void recordAttempt(const KHResult& r) {
+static void recordAttempt(KHResult& r) {
+  if (!r.completedTimestamp) r.completedTimestamp=(uint32_t)time(nullptr);
   storeLastKHResult(r);
-  if(!isAbortRequested()&&(!isfinite(r.khValue)||r.hardwareFault))markMeasurementFailed();
+  if(!r.rawRun&&!isAbortRequested()&&(!isfinite(r.khValue)||r.hardwareFault))markMeasurementFailed();
   if (!LittleFS.exists("/history")) LittleFS.mkdir("/history");
-  File f = LittleFS.open("/history/attempts.csv", "a");
-  if (f) {
-    f.printf("%u,%u,%.6f,%d,%d,%d,%.3f,%.5f,%.6f,%d,%lu,%.2f,%.0f\n",
+  char line[512];
+    snprintf(line,sizeof(line),"%u,%u,%.6f,%d,%d,%d,%.3f,%.5f,%.6f,%d,%lu,%.2f,%.0f\n",
       (unsigned)time(nullptr), r.runId, r.khValue, r.rawRun, r.suspect,
       r.hardwareFault, r.measurementTemp, r.granR2, r.granSlopeRatio,
       r.phReversals, r.elapsedSec, configStore.getMixDelay()/1000.0f,
       configStore.getDropVolumeUL());
-    f.close();
-  } else publishError("Could not save measurement attempt");
-  // Additive provenance sidecar preserves the original attempts.csv column contract.
-  File sources=LittleFS.open("/history/attempt_sources.csv","a");
-  if(sources){sources.printf("%u,%u,%s,%.3f\n",(unsigned)time(nullptr),r.runId,
-    !isfinite(r.measurementTemp)?"unavailable":r.temperatureFromSensor?"sensor":"configured_fallback",r.measurementTemp);sources.close();noteTemperatureProvenance();}
-  else publishError("Could not save measurement temperature source");
+  appendEvidenceLine("/history/attempts.csv",line);
+  snprintf(line,sizeof(line),"%u,%u,%s,%.3f\n",r.completedTimestamp,r.runId,
+    !isfinite(r.measurementTemp)?"unavailable":r.temperatureFromSensor?"sensor":"configured_fallback",r.measurementTemp);
+  if(appendEvidenceLine("/history/attempt_sources.csv",line))noteTemperatureProvenance();
 
 }
 
@@ -525,15 +519,14 @@ static void runSingleKH(bool raw) {
     return;
   }
 
-  // Preserve the first observation's curve and replay program before retry overwrites RAM.
-  std::unique_ptr<TitrationPoint[]> points(new(std::nothrow) TitrationPoint[MAX_TITRATION_POINTS]);
+  // Preserve the selected replay program; the labelled diagnostic curve remains the latest attempt.
   std::unique_ptr<TitrationStep[]> program(new(std::nothrow) TitrationStep[MAX_PROGRAM_STEPS]);
-  if (!points || !program) {
+  if (!program) {
     publishError("Insufficient memory for safe retry; first attempt retained");
     if (usableKH(first)) { first.suspect = false; publishKHResult(first, firstCompleted); publishDeviationAlert(first, pred); }
+    else markMeasurementFailed();
     return;
   }
-  const int pointCount = copyAnalysisPoints(points.get(), MAX_TITRATION_POINTS);
   const int programLen = g_titrProgramLen;
   const bool programTrunc = g_titrProgramTrunc;
   if (programLen > 0) memcpy(program.get(), g_titrProgram, programLen * sizeof(TitrationStep));
@@ -550,12 +543,12 @@ static void runSingleKH(bool raw) {
   }
   int selected = closestKH(pred.predicted, first.khValue, usableKH(first), second.khValue, usableKH(second));
   if (selected < 0) {
+    markMeasurementFailed();
     publishError("Neither attempt passed measurement quality checks; both retained");
     return;
   }
   KHResult accepted = selected == 0 ? first : second;
   if (selected == 0) {
-    storeAnalysisPoints(points.get(), pointCount);
     if (programLen > 0) memcpy(g_titrProgram, program.get(), programLen * sizeof(TitrationStep));
     g_titrProgramLen = programLen;
     g_titrProgramTrunc = programTrunc;
@@ -617,7 +610,7 @@ static void measureKHPrecisionTest() {
       KHPrediction pred = predictKH(timestamps, values, n, (uint32_t)time(nullptr));
       publishKHResult(r);
       publishDeviationAlert(r, pred);
-    }
+    } else markMeasurementFailed();
     resultHours[validCount] = (millis() - testStart) / 3600000.0f;
     results[validCount++] = r.khValue;
 
@@ -704,7 +697,7 @@ static void runMotorDiagnostic(char mode);
 static void runDispenseTest(char mode);
 
 static uint32_t nextOperationId(){
-  static uint32_t previous=0;uint32_t id=(uint32_t)time(nullptr);
+  static uint32_t previous=max(configStore.getObservation(true).runId,configStore.getObservation(false).runId);uint32_t id=(uint32_t)time(nullptr);
   if(id<MIN_VALID_EPOCH)id=millis();if(id<=previous)id=previous+1;previous=id;return id;
 }
 
@@ -789,7 +782,7 @@ void processPendingCommand() {
           pH = mean;  // update global pH for UI display
           char phBuf[16];
           snprintf(phBuf, sizeof(phBuf), "%.2f", mean);
-          mqttManager.publish(MQstartpH, phBuf, true);
+          recordChamberPHTimestamp();
           char msgBuf[96];
           snprintf(msgBuf, sizeof(msgBuf),
             "pH: %.2f (min: %.2f, max: %.2f, SD: %.3f, n=%d)",
@@ -805,7 +798,7 @@ void processPendingCommand() {
         } else {
           char phBuf[16];
           snprintf(phBuf, sizeof(phBuf), "%.2f", pH);
-          mqttManager.publish(MQstartpH, phBuf, true);
+          recordChamberPHTimestamp();
           snprintf(phBuf, sizeof(phBuf), "pH: %.2f", pH);
           publishMessage(phBuf);
         }
@@ -1400,7 +1393,7 @@ KHResult measureKH() {
   g_titrProgramLen = 0;
   g_titrProgramTrunc = false;
   units = 0;
-  broadcastTitrationStart();
+  broadcastTitrationStart(result.runId);
 
   if(!prepareMotorOperation(result.runId,MotorMask::Both)) {
     result.hardwareFault=hasMotorFault();publishError(motorFailureMessage("Measurement preflight"));
@@ -1598,7 +1591,7 @@ KHResult measureKH() {
 
   if (errorflag == 0) {
     startPH = pH;
-    if (!rawMeasurementActive) { configStore.setLastStartPH(startPH); updateCachedLastStartPH(startPH); recordSamplePHTimestamp(); }
+    result.sampleTimestamp=(uint32_t)time(nullptr);
     broadcastState();
     mqttManager.loop();
 
@@ -2378,6 +2371,7 @@ void setup() {
   ArduinoOTA.setPassword(KH_OTA_PASSWORD);
 #endif
   ArduinoOTA.onStart([]() {
+    if(ArduinoOTA.getCommand()==U_SPIFFS)LittleFS.end();
     Serial.println("OTA Start");
   });
   ArduinoOTA.onEnd([]() {
@@ -2534,14 +2528,16 @@ void loop() {
 
   // Recompute slope once after NTP sync (boot-time call runs before NTP is ready)
   static bool slopeRecomputed = false;
-  if (!slopeRecomputed && scheduler.isTimeSynced()) {
-    slopeRecomputed = true;
+  static uint32_t lastTrendRefresh=0;
+  if ((!slopeRecomputed || millis()-lastTrendRefresh>=3600000UL) && scheduler.isTimeSynced()) {
+    slopeRecomputed = true;lastTrendRefresh=millis();
     float slope = computeKHSlope();
     computePredictionCurve();
     if (!isnan(slope)) {
       char mqBuf[16]; snprintf(mqBuf, sizeof(mqBuf), "%.3f", slope);
       mqttManager.publish(MQkhSlope, mqBuf, true);
     } else {
+      mqttManager.publish(MQkhSlope,"None",true);
       broadcastMessage("Trend slope: insufficient data (need 2+ calendar days in window)");
     }
     broadcastState();
@@ -2553,7 +2549,9 @@ void loop() {
   handlePendingWSClient();  // Send state to newly connected WS clients (deferred from Core 0)
 
   // Publish HA Discovery on first MQTT connect or after HA restart
-  if (mqttManager.isConnected() && !discoveryPublished) {
+  static uint32_t lastDiscoveryTry=0;
+  if (mqttManager.isConnected() && !discoveryPublished && (!lastDiscoveryTry || millis()-lastDiscoveryTry>=30000)) {
+    lastDiscoveryTry=millis();
     publishAllDiscovery();
     publishAllConfigStates();
     mqttManager.publish(topicMeasuring, isMeasuringKH ? "ON" : "OFF", true);
@@ -2568,7 +2566,7 @@ void loop() {
       mqttManager.publish(MQstartpH, mqBuf, true); }
     // New entity states (measuring, next_measurement) published in first diagnostics cycle
 
-    discoveryPublished = true;
+    discoveryPublished = wasDiscoveryDelivered();
     publishRecoveryMonitoring(true);
   }
 

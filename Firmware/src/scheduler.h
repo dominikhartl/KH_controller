@@ -12,6 +12,7 @@ public:
   void begin();
   void loop();
   bool isTimeSynced();
+  uint32_t freshnessLimitSeconds();
   void onMeasurementDue(MeasurementCallback cb);
   void resetDailyFlags();
 
@@ -31,6 +32,8 @@ private:
 
   // Fallback interval-based scheduling
   unsigned long lastMeasurementTime = 0;
+  unsigned long bootTime = 0;
+  bool hasMeasured = false;
   static const unsigned long FALLBACK_INTERVAL_MS = 21600000; // 6 hours
 
   // Schedule state (24 slots max for 1h interval mode)

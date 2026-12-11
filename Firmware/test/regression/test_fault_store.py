@@ -8,6 +8,7 @@ class StoreTests(unittest.TestCase):
   code=r'''
 #include "fault_store.h"
 #include <cassert>
+#include <atomic>
 #include <ctime>
 #include <map>
 #include <string>

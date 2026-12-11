@@ -23,3 +23,9 @@ RecoveryStatus copyRecoveryStatus();
 FaultJournal copyFaultHistory();
 void serviceFaultStore(bool outputsStopped);
 void addRecoveryJson(JsonObject out);
+
+// Sticky until reboot: a retained record could not be saved. Independent of journal health.
+void markEvidenceStorageFault();
+
+bool tryLockFaultFiles();
+void unlockFaultFiles();

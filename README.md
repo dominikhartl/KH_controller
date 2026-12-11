@@ -9,7 +9,7 @@ When I built the first prototype, I made an explanatory video (in English):
 
 ## How It Works
 
-The device takes a water sample from the aquarium and titrates it with dilute hydrochloric acid (HCl). The volume of acid needed to lower the pH to 4.3 determines the carbonate hardness. The firmware uses a two-phase titration approach:
+The device takes a water sample from the aquarium and titrates it with dilute hydrochloric acid (HCl). The volume of acid needed to lower the pH to 4.5 determines the carbonate hardness. The firmware uses a two-phase titration approach:
 
 1. **Fast phase** - Dispenses acid in adaptive batches (ramping down as pH approaches threshold) until near the endpoint
 2. **Precise phase** - Adaptive 2-4 drop steps with high-precision pH measurement
@@ -23,7 +23,7 @@ The device takes a water sample from the aquarium and titrates it with dilute hy
 - **Adaptive measurement**: More readings and longer mixing time near the endpoint
 - **Cross-validation**: Compares Gran and fixed-pH results to detect unreliable measurements
 - **Outlier rejection**: Median-filtered pH readings with automatic outlier removal
-- **3-point pH calibration**: Linear least-squares fit across pH 4, 7, and 10 buffer solutions
+- **3-point pH calibration**: Piecewise linear calibration through pH 4, 7, and 10 buffers, with per-point temperature provenance
 - **Optional EZO pH**: Atlas Scientific EZO pH circuit provides ±0.002 pH accuracy with onboard calibration
 
 ## Features

@@ -1,11 +1,16 @@
 #ifndef CONFIG_STORE_H
 #define CONFIG_STORE_H
 
-#include <Preferences.h>
+#include "checked_preferences.h"
+#include "observation_state.h"
 
 class ConfigStore {
 public:
   void begin();
+  void beginWriteCheck() { prefs.resetWriteStatus(); }
+  bool writesSucceeded() const { return prefs.writesSucceeded(); }
+  Observation getObservation(bool accepted);
+  bool saveObservation(const Observation& observation, bool accepted);
 
   // Device name (mDNS hostname, MQTT prefix, UI title)
   void getDeviceName(char* buf, size_t len);
@@ -164,6 +169,15 @@ public:
   void setLastKH(float v);
   void setLastStartPH(float v);
 
+  struct ScheduleConfig {
+    uint32_t magic=0x4b485331;
+    uint16_t slots[8]={120,480,840,1200,0,0,0,0};
+    uint16_t anchor=1200;
+    uint8_t count=4,mode=1,interval=6;
+  };
+  ScheduleConfig getScheduleConfig();
+  bool saveScheduleConfig(const ScheduleConfig& schedule);
+
   // Schedule (minutes from midnight, up to 8 slots)
   uint8_t getScheduleCount();
   uint16_t getScheduleTime(uint8_t index);
@@ -207,7 +221,7 @@ public:
   void setDriverMode(bool sample, uint8_t mode);
 
 private:
-  Preferences prefs;
+  CheckedPreferences prefs;
   void migrateFromEEPROM();
 };
 

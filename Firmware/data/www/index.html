@@ -86,7 +86,7 @@
       <div class="metric-card">
         <span class="mc-label">Chamber pH</span>
         <span class="mc-value" id="val-mesph">--</span>
-        <span class="mc-sub">latest</span>
+        <span id="chamber-meta" class="mc-sub">Chamber reading: time unavailable</span>
         <button class="cmd-btn primary in-card" data-cmd="p">Measure pH</button>
       </div>
       <div class="metric-card" id="hcl-card">
@@ -104,6 +104,7 @@
     </div>
 
     <div id="hcl-editor" class="card" hidden><label>Remaining acid (mL)<input type="number" id="cfg-hcl_volume" min="0" max="20000" step="1" data-explicit-save></label><div class="btn-row"><button class="cmd-btn" data-save-config="hcl_volume">Save volume</button><button class="cmd-btn" id="cancel-hcl">Cancel</button></div></div>
+    <p class="cfg-hint"><span id="accepted-run"></span> · <span id="curve-run"></span></p>
     <p id="latest-attempt" class="cfg-hint"></p>
     <div id="alerts" class="alerts"></div>
   </section>
@@ -136,16 +137,16 @@
 
       <div id="kh-layers" class="kh-layers" aria-label="KH chart layers; Score shows heuristic quality">
         <label><input type="checkbox" id="kh-show-points" checked> Points</label>
-        <label><input type="checkbox" id="kh-show-smooth" checked> Smooth</label>
+        <label><input type="checkbox" id="kh-show-smooth"> Smooth</label>
         <label><input type="checkbox" id="kh-show-trend" checked> Trend</label>
         <label><input type="checkbox" id="kh-show-score"> Score</label>
-        <label><input type="checkbox" id="kh-show-forecast" checked> Forecast</label>
+        <label><input type="checkbox" id="kh-show-forecast"> Forecast</label>
       </div>
 
       <div id="kh-trend" class="chart-sub">Trend: <strong id="val-kh-slope-h">--</strong> dKH/day</div>
       <div id="gran-info" class="gran-info" style="display:none"></div>
       <div id="gran-quality" class="gran-quality" style="display:none">
-        <span>Confidence: <strong id="val-confidence">--</strong></span><p class="history-explanation">Heuristic fit quality, not an accuracy probability.</p>
+        <span>Fit quality: <strong id="val-confidence">--</strong></span><p class="history-explanation">Heuristic fit quality, not an accuracy probability.</p>
       </div>
 
       <details class="gran-details" id="gran-details" style="display:none">

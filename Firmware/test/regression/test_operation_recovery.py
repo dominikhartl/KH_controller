@@ -32,7 +32,7 @@ void setMotorOperationContext(uint32_t,const char*){++contexts;}
 int units=123,g_titrProgramLen=9;bool g_titrProgramTrunc=true;
 int analysisPoints=15,chartPoints=15;
 struct TitrationPoint{};void storeAnalysisPoints(TitrationPoint*,int n){analysisPoints=n;}
-void broadcastTitrationStart(){chartPoints=0;}
+void broadcastTitrationStart(uint32_t){chartPoints=0;}
 struct KHResult{float khValue,khGran,khEndpoint,khCI,crossValDiff,granSlopeRatio,measurementTemp;uint32_t runId;bool rawRun,hardwareFault=false;};
 void processPendingCommand(){
 ''' + command + r'''

@@ -4,12 +4,15 @@
 #include <ESPAsyncWebServer.h>
 #include <atomic>
 #include "activity_context.h"
+#include "observation_state.h"
 extern ActivityContext measurementActivity;
 
 struct GranWindowResult;
 
 struct KHResult {
   uint32_t runId;
+  uint32_t sampleTimestamp;
+  uint32_t completedTimestamp;
   bool rawRun;
   bool suspect;
   bool hardwareFault;
@@ -63,13 +66,16 @@ void broadcastStateLight();  // Dynamic values only, zero NVS reads — safe dur
 void safeTextAll(const char* msg, size_t len);
 void safeTextAll(const char* msg);
 void initBroadcastCache();           // Populate RAM caches from NVS (call once in setup)
-void updateCachedKH(float kh);
+void updateCachedKH(float kh, uint32_t completedAt);
+void acceptKHObservation(const KHResult& r);
+Observation getAcceptedObservation();
+void recordChamberPHTimestamp();
 void updateCachedLastStartPH(float sph);
-void recordSamplePHTimestamp();
+void recordSamplePHTimestamp(uint32_t acquiredAt);
 void updateCachedHClVol(float vol);
 void handlePendingWSClient();  // Process deferred WS connect + config change broadcasts (Core 1 only)
 void broadcastTitrationPH(float ph, int units);
-void broadcastTitrationStart();
+void broadcastTitrationStart(uint32_t runId);
 void broadcastMessage(const char* msg);
 void broadcastError(const char* msg);
 void broadcastProgress(int percent);
@@ -111,3 +117,7 @@ class ConfigMutationGuard {
 };
 
 #endif // WEB_SERVER_H
+
+bool appendEvidenceLine(const char* path,const char* line);
+
+bool isBackupLeaseActive();

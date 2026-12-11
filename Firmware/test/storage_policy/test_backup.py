@@ -1,5 +1,7 @@
 """Run the production backup script against isolated files and a fake HTTP server."""
 import contextlib
+import os
+import json
 import io
 from pathlib import Path
 import runpy
@@ -18,18 +20,29 @@ class Environment:
     def subst(self, key):
         return {'$PROJECT_DIR':str(self.root), '$BUILD_DIR':str(self.root/'build'), '$UPLOAD_PORT':'test.invalid'}[key]
     def AddPostAction(self, *args): pass
+    def AddPreAction(self,*args): pass
 class BackupTests(unittest.TestCase):
-    def run_script(self, root, fail=False):
+    def run_script(self, root, fail=False, absent=False):
         module = types.ModuleType('SCons.Script'); module.COMMAND_LINE_TARGETS=['uploadfs']
         calls=[]
         def fetch(url, timeout):
-            name=url.rsplit('/',1)[1]; calls.append(name)
+            name=(url if isinstance(url,str) else url.full_url).rsplit('/',1)[1]; calls.append(name)
+            if name=='begin':return Response(json.dumps({'schema':2,'token':42,'files':[] if absent else [{'path':'/history/'+n,'size':len('retained-'+n)} for n in FILES]+[{'path':'/diagnostics/faults-a.bin','size':len('retained-faults-a.bin')}]}).encode())
+            if name in ('renew','end'):return Response(b'{}')
             if name=='recovery-files': return Response(b'{"schema":1,"files":["faults-a.bin"]}')
             if fail and name=='precision.csv': raise TimeoutError('injected interruption')
             return Response(('retained-'+name).encode())
-        with patch.dict(sys.modules, {'SCons':types.ModuleType('SCons'), 'SCons.Script':module}), patch('urllib.request.urlopen', fetch), patch('atexit.register'), contextlib.redirect_stdout(io.StringIO()):
+        with patch.dict(os.environ,{'KH_BACKUP_PASSWORD':'test-password'}), patch.dict(sys.modules, {'SCons':types.ModuleType('SCons'), 'SCons.Script':module}), patch('urllib.request.urlopen', fetch), patch('atexit.register'), contextlib.redirect_stdout(io.StringIO()):
             result=runpy.run_path(str(SCRIPT),init_globals={'env':Environment(root),'Import':lambda name:None})
         return result,calls
+    def test_authoritative_empty_manifest_is_valid(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);(root/'data/www').mkdir(parents=True)
+            (root/'data/www/app.js').write_text('original')
+            result,calls=self.run_script(root,absent=True)
+            self.assertEqual(calls,['begin','renew'])
+            self.assertEqual(list((root/'data/history').iterdir()),[])
+            result['restore_originals']()
     def test_failure_never_builds_partial_history_or_removes_ui(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); (root/'data/www').mkdir(parents=True)
@@ -43,7 +56,7 @@ class BackupTests(unittest.TestCase):
             root=Path(d); (root/'data/www').mkdir(parents=True)
             (root/'data/www/app.js').write_text('original')
             result,calls=self.run_script(root)
-            self.assertEqual(calls,FILES+["recovery-files","faults-a.bin"])
+            self.assertEqual(calls,["begin"]+FILES+["faults-a.bin","renew"])
             self.assertEqual((root/"data/diagnostics/faults-a.bin").read_bytes(),b"retained-faults-a.bin")
             for name in FILES:
                 self.assertEqual((root/'data/history'/name).read_bytes(),('retained-'+name).encode())
